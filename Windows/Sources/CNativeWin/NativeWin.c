@@ -77,6 +77,11 @@ struct OLNative {
     int crop_y;
     int crop_w;
     int crop_h;
+    int crop_locked;
+    int crop_frame_w;
+    int crop_frame_h;
+    uint8_t *crop_blit_buf;
+    size_t crop_blit_cap;
     int pending_crop_x;
     int pending_crop_y;
     int pending_crop_w;
@@ -95,15 +100,13 @@ struct OLNative {
 static int detect_bgra_black_bars(const uint8_t *bgra, int w, int h, int stride,
                                   int *ox, int *oy, int *ow, int *oh) {
     if (!bgra || w < 64 || h < 64 || stride < w * 4) return 0;
-    const int threshold = 22;
+    const int threshold = 14;
     const int min_samples = 2;
-    int y_step = h / 120;
-    if (y_step < 2) y_step = 2;
-    int x_step = w / 120;
-    if (x_step < 2) x_step = 2;
+    int y_step = h / 180;
+    if (y_step < 1) y_step = 1;
 
     int left = -1;
-    for (int x = 0; x < w; x += 2) {
+    for (int x = 0; x < w; x++) {
         int count = 0;
         for (int y = 0; y < h; y += y_step) {
             const uint8_t *p = bgra + (size_t)y * (size_t)stride + (size_t)x * 4;
@@ -116,7 +119,7 @@ static int detect_bgra_black_bars(const uint8_t *bgra, int w, int h, int stride,
     if (left < 0) return 0;
 
     int right = -1;
-    for (int x = w - 1; x >= left; x -= 2) {
+    for (int x = w - 1; x >= left; x--) {
         int count = 0;
         for (int y = 0; y < h; y += y_step) {
             const uint8_t *p = bgra + (size_t)y * (size_t)stride + (size_t)x * 4;
@@ -128,140 +131,179 @@ static int detect_bgra_black_bars(const uint8_t *bgra, int w, int h, int stride,
     }
     if (right <= left) return 0;
 
-    int top = -1;
-    for (int y = 0; y < h; y += 2) {
-        int count = 0;
-        const uint8_t *row = bgra + (size_t)y * (size_t)stride;
-        for (int x = left; x <= right; x += x_step) {
-            const uint8_t *p = row + (size_t)x * 4;
-            if (p[0] > threshold || p[1] > threshold || p[2] > threshold) {
-                if (++count >= min_samples) { top = y; break; }
-            }
-        }
-        if (top >= 0) break;
-    }
-    if (top < 0) return 0;
+    int raw_bar = left < (w - 1 - right) ? left : (w - 1 - right);
+    int side_bar = raw_bar > 2 ? raw_bar - 2 : 0;
+    side_bar &= ~1;
 
-    int bottom = -1;
-    for (int y = h - 1; y >= top; y -= 2) {
-        int count = 0;
-        const uint8_t *row = bgra + (size_t)y * (size_t)stride;
-        for (int x = left; x <= right; x += x_step) {
-            const uint8_t *p = row + (size_t)x * 4;
-            if (p[0] > threshold || p[1] > threshold || p[2] > threshold) {
-                if (++count >= min_samples) { bottom = y; break; }
-            }
-        }
-        if (bottom >= 0) break;
-    }
-    if (bottom <= top) return 0;
+    int min_bar_x = (w * 5) / 100;
+    if (min_bar_x < 16) min_bar_x = 16;
+    if (side_bar < min_bar_x) side_bar = 0;
 
-    left = left > 2 ? left - 2 : 0;
-    top = top > 2 ? top - 2 : 0;
-    right = (right + 2 < w) ? right + 2 : (w - 1);
-    bottom = (bottom + 2 < h) ? bottom + 2 : (h - 1);
+    int cw = w - side_bar * 2;
+    int min_w = w / 5;
+    if (min_w < 64) min_w = 64;
+    if (cw < min_w) return 0;
 
-    int min_bar_x = (w * 3) / 100; if (min_bar_x < 8) min_bar_x = 8;
-    int min_bar_y = (h * 3) / 100; if (min_bar_y < 8) min_bar_y = 8;
-    if (left < min_bar_x) left = 0;
-    if ((w - 1 - right) < min_bar_x) right = w - 1;
-    if (top < min_bar_y) top = 0;
-    if ((h - 1 - bottom) < min_bar_y) bottom = h - 1;
-
-    left &= ~1;
-    top &= ~1;
-    int right_ex = (right + 2) & ~1;
-    if (right_ex > w) right_ex = w;
-    int bottom_ex = (bottom + 2) & ~1;
-    if (bottom_ex > h) bottom_ex = h;
-    if (right_ex <= left) right_ex = w;
-    if (bottom_ex <= top) bottom_ex = h;
-
-    int cw = right_ex - left;
-    int ch = bottom_ex - top;
-    int min_w = w / 5; if (min_w < 64) min_w = 64;
-    int min_h = h / 5; if (min_h < 64) min_h = 64;
-    if (cw < min_w || ch < min_h) return 0;
-
-    *ox = left;
-    *oy = top;
+    *ox = side_bar;
+    *oy = 0;
     *ow = cw;
-    *oh = ch;
+    *oh = h;
     return 1;
-}
-
-static int crop_within_tol(int x1, int y1, int w1, int h1, int x2, int y2, int w2, int h2) {
-    const int tol = 8;
-    return abs(x1 - x2) <= tol && abs(y1 - y2) <= tol &&
-           abs(w1 - w2) <= tol && abs(h1 - h2) <= tol;
 }
 
 static int update_crop_for_frame_locked(OLNative *n, const uint8_t *bgra, int w, int h, int stride, int force_scan) {
     if (!n || w <= 0 || h <= 0) return 0;
-    if (n->crop_w <= 0 || n->crop_h <= 0 ||
-        n->crop_x + n->crop_w > w || n->crop_y + n->crop_h > h ||
-        !n->auto_crop_enabled) {
+
+    if (!n->auto_crop_enabled) {
         int changed = (n->crop_x != 0 || n->crop_y != 0 || n->crop_w != w || n->crop_h != h);
         n->crop_x = 0;
         n->crop_y = 0;
         n->crop_w = w;
         n->crop_h = h;
+        n->crop_locked = 0;
+        n->crop_frame_w = w;
+        n->crop_frame_h = h;
         n->pending_crop_count = 0;
-        if (!n->auto_crop_enabled) return changed;
+        return changed;
     }
-    if (!n->auto_crop_enabled || !bgra) return 0;
+
+    int res_changed = (n->crop_frame_w != w || n->crop_frame_h != h);
+    if (res_changed || n->crop_w <= 0 || n->crop_h <= 0 ||
+        n->crop_x + n->crop_w > w || n->crop_y + n->crop_h > h) {
+        n->crop_locked = 0;
+        n->crop_frame_w = w;
+        n->crop_frame_h = h;
+        n->crop_x = 0;
+        n->crop_y = 0;
+        n->crop_w = w;
+        n->crop_h = h;
+        n->pending_crop_count = 0;
+    }
+
+    if (!bgra) return res_changed ? 1 : 0;
 
     n->crop_scan_counter++;
-    if (!force_scan && (n->crop_scan_counter % 8) != 1 && n->crop_w > 0) {
+    if (!force_scan && n->crop_locked && (n->crop_scan_counter % 8) != 1) {
         return 0;
     }
 
     int cx = 0, cy = 0, cw = w, ch = h;
     if (!detect_bgra_black_bars(bgra, w, h, stride, &cx, &cy, &cw, &ch)) {
-        return 0;
+        return res_changed ? 1 : 0;
     }
 
-    if (n->crop_w == w && n->crop_h == h && n->crop_x == 0 && n->crop_y == 0 && n->pending_crop_count == 0 && force_scan) {
-        if (cx != 0 || cy != 0 || cw != w || ch != h) {
-            n->crop_x = cx; n->crop_y = cy; n->crop_w = cw; n->crop_h = ch;
-            return 1;
-        }
-        return 0;
-    }
-
-    if (crop_within_tol(cx, cy, cw, ch, n->crop_x, n->crop_y, n->crop_w, n->crop_h)) {
-        n->pending_crop_count = 0;
-        return 0;
-    }
-
-    int expanding = (cx < n->crop_x || cy < n->crop_y ||
-                     (cx + cw) > (n->crop_x + n->crop_w) ||
-                     (cy + ch) > (n->crop_y + n->crop_h));
-    int needed = expanding ? 2 : 4;
-    if (force_scan && n->crop_x == 0 && n->crop_y == 0 && n->crop_w == w && n->crop_h == h) {
-        needed = 1;
-    }
-
-    if (n->pending_crop_count > 0 &&
-        crop_within_tol(cx, cy, cw, ch, n->pending_crop_x, n->pending_crop_y, n->pending_crop_w, n->pending_crop_h)) {
-        n->pending_crop_count++;
-    } else {
-        n->pending_crop_x = cx;
-        n->pending_crop_y = cy;
-        n->pending_crop_w = cw;
-        n->pending_crop_h = ch;
-        n->pending_crop_count = 1;
-    }
-
-    if (n->pending_crop_count >= needed) {
+    if (!n->crop_locked) {
+        int changed = (cx != n->crop_x || cy != n->crop_y || cw != n->crop_w || ch != n->crop_h);
         n->crop_x = cx;
-        n->crop_y = cy;
+        n->crop_y = 0;
         n->crop_w = cw;
-        n->crop_h = ch;
+        n->crop_h = h;
+        n->crop_locked = 1;
+        n->pending_crop_count = 0;
+        return changed ? 1 : (res_changed ? 1 : 0);
+    }
+
+    // Expand-only monotonic high-water mark: expand immediately if active content widens,
+    // never shrink inward during dark-mode screens.
+    if (cx < n->crop_x) {
+        n->crop_x = cx;
+        n->crop_y = 0;
+        n->crop_w = cw;
+        n->crop_h = h;
         n->pending_crop_count = 0;
         return 1;
     }
-    return 0;
+
+    return res_changed ? 1 : 0;
+}
+
+static void compute_video_dest_rect(int cw, int ch, int sw, int sh,
+                                    int *out_dx, int *out_dy, int *out_dw, int *out_dh) {
+    if (cw <= 0 || ch <= 0 || sw <= 0 || sh <= 0) {
+        if (out_dx) *out_dx = 0;
+        if (out_dy) *out_dy = 0;
+        if (out_dw) *out_dw = 0;
+        if (out_dh) *out_dh = 0;
+        return;
+    }
+    double scaleX = (double)cw / (double)sw;
+    double scaleY = (double)ch / (double)sh;
+    double scale = scaleX < scaleY ? scaleX : scaleY;
+    int dw = (int)llround((double)sw * scale);
+    int dh = (int)llround((double)sh * scale);
+    if (dw < 1) dw = 1;
+    if (dw > cw) dw = cw;
+    if (dh < 1) dh = 1;
+    if (dh > ch) dh = ch;
+    int dx = (cw - dw) / 2;
+    int dy = (ch - dh) / 2;
+    if (out_dx) *out_dx = dx;
+    if (out_dy) *out_dy = dy;
+    if (out_dw) *out_dw = dw;
+    if (out_dh) *out_dh = dh;
+}
+
+static void blit_bgra_cropped_to_hdc(HDC hdc, const uint8_t *pixels, int fw, int fh, int stride,
+                                     int sx, int sy, int sw, int sh, int cw, int ch,
+                                     uint8_t **scratch_buf, size_t *scratch_cap) {
+    if (!hdc || !pixels || fw <= 0 || fh <= 0 || sw <= 0 || sh <= 0 || cw <= 0 || ch <= 0) return;
+
+    int dx = 0, dy = 0, dw = 0, dh = 0;
+    compute_video_dest_rect(cw, ch, sw, sh, &dx, &dy, &dw, &dh);
+
+    HBRUSH black = (HBRUSH)GetStockObject(BLACK_BRUSH);
+    if (dy > 0) {
+        RECT topBar = { 0, 0, cw, dy };
+        RECT botBar = { 0, dy + dh, cw, ch };
+        FillRect(hdc, &topBar, black);
+        FillRect(hdc, &botBar, black);
+    }
+    if (dx > 0) {
+        RECT leftBar = { 0, 0, dx, ch };
+        RECT rightBar = { dx + dw, 0, cw, ch };
+        FillRect(hdc, &leftBar, black);
+        FillRect(hdc, &rightBar, black);
+    }
+
+    const uint8_t *src_ptr = pixels;
+    int src_width_pixels = stride / 4;
+    int is_cropped = (sx > 0 || sy > 0 || sw != fw || sh != fh);
+
+    if (is_cropped && scratch_buf && scratch_cap) {
+        size_t row_bytes = (size_t)sw * 4u;
+        size_t need_bytes = row_bytes * (size_t)sh;
+        if (need_bytes > *scratch_cap) {
+            uint8_t *resized = (uint8_t *)realloc(*scratch_buf, need_bytes);
+            if (resized) {
+                *scratch_buf = resized;
+                *scratch_cap = need_bytes;
+            }
+        }
+        if (*scratch_buf && *scratch_cap >= need_bytes) {
+            for (int row = 0; row < sh; row++) {
+                const uint8_t *src_row = pixels + (size_t)(sy + row) * (size_t)stride + (size_t)sx * 4u;
+                memcpy(*scratch_buf + (size_t)row * row_bytes, src_row, row_bytes);
+            }
+            src_ptr = *scratch_buf;
+            src_width_pixels = sw;
+            sx = 0;
+            sy = 0;
+        }
+    }
+
+    BITMAPINFO bmi;
+    ZeroMemory(&bmi, sizeof(bmi));
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = src_width_pixels;
+    bmi.bmiHeader.biHeight = -sh;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    const uint8_t *src_rows = (sx == 0 && src_width_pixels == sw) ? src_ptr : (src_ptr + (size_t)sy * (size_t)stride);
+    SetStretchBltMode(hdc, HALFTONE);
+    SetBrushOrgEx(hdc, dx, dy, NULL);
+    StretchDIBits(hdc, dx, dy, dw, dh, sx, 0, sw, sh, src_rows, &bmi, DIB_RGB_COLORS, SRCCOPY);
 }
 
 // ============================================================================
@@ -389,6 +431,9 @@ static void release_native(OLNative *n) {
         }
         free(n->last_frame_bytes);
         n->last_frame_bytes = NULL;
+        free(n->crop_blit_buf);
+        n->crop_blit_buf = NULL;
+        n->crop_blit_cap = 0;
         LeaveCriticalSection(&n->lock);
         DeleteCriticalSection(&n->lock);
         free(n);
@@ -672,6 +717,7 @@ int ol_internal_file_nonempty(const char *utf8_path) {
 
 static HWND g_main_hwnd = NULL;
 static HWND g_video_hwnd = NULL;
+static OLNative *g_video_native = NULL;
 
 static LRESULT CALLBACK low_level_kb_proc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (nCode == HC_ACTION && g_captured_native && g_captured_native->inhibited) {
@@ -1801,7 +1847,25 @@ void ol_native_emit_input(OLNative *n, int kind, int code, double x, double y) {
 
 void ol_native_geometry(OLNative *n, double *width, double *height, double *video_width, double *video_height) {
     if (!n) return;
+    double live_w = 0.0, live_h = 0.0;
+    int has_live = 0;
+    if (g_video_hwnd && g_video_native == n && IsWindowVisible(g_video_hwnd)) {
+        RECT rc = {0};
+        if (GetClientRect(g_video_hwnd, &rc)) {
+            int cw = rc.right - rc.left;
+            int ch = rc.bottom - rc.top;
+            if (cw > 0 && ch > 0) {
+                live_w = (double)cw;
+                live_h = (double)ch;
+                has_live = 1;
+            }
+        }
+    }
     EnterCriticalSection(&n->lock);
+    if (has_live) {
+        n->widget_width = live_w;
+        n->widget_height = live_h;
+    }
     if (width) *width = n->widget_width;
     if (height) *height = n->widget_height;
     if (video_width) *video_width = (double)n->last_frame_width;
@@ -1813,6 +1877,7 @@ void ol_native_set_auto_crop(OLNative *n, int enabled) {
     if (!n) return;
     EnterCriticalSection(&n->lock);
     n->auto_crop_enabled = enabled ? 1 : 0;
+    n->crop_locked = 0;
     n->crop_scan_counter = 0;
     n->pending_crop_count = 0;
     int fw = n->last_frame_width;
@@ -1870,6 +1935,7 @@ void ol_native_reset_crop(OLNative *n) {
     n->crop_y = 0;
     n->crop_w = fw;
     n->crop_h = fh;
+    n->crop_locked = 0;
     n->pending_crop_count = 0;
     LeaveCriticalSection(&n->lock);
     if (changed && fw > 0 && fh > 0 && n->callback) {
@@ -1880,6 +1946,70 @@ void ol_native_reset_crop(OLNative *n) {
     if (g_video_hwnd && IsWindowVisible(g_video_hwnd)) {
         InvalidateRect(g_video_hwnd, NULL, FALSE);
     }
+}
+
+int ol_native_render_cropped_preview(OLNative *n, int out_w, int out_h, uint8_t *out_bgra) {
+    if (!n || out_w <= 0 || out_h <= 0 || !out_bgra) return 0;
+
+    HDC screenDC = GetDC(NULL);
+    HDC memDC = CreateCompatibleDC(screenDC);
+    if (!memDC) {
+        if (screenDC) ReleaseDC(NULL, screenDC);
+        return 0;
+    }
+
+    BITMAPINFO bmi;
+    ZeroMemory(&bmi, sizeof(bmi));
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = out_w;
+    bmi.bmiHeader.biHeight = -out_h;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void *dib_bits = NULL;
+    HBITMAP dib = CreateDIBSection(memDC, &bmi, DIB_RGB_COLORS, &dib_bits, NULL, 0);
+    if (!dib || !dib_bits) {
+        if (dib) DeleteObject(dib);
+        DeleteDC(memDC);
+        if (screenDC) ReleaseDC(NULL, screenDC);
+        return 0;
+    }
+
+    HGDIOBJ oldBmp = SelectObject(memDC, dib);
+    int rendered = 0;
+
+    EnterCriticalSection(&n->lock);
+    int fw = n->last_frame_width;
+    int fh = n->last_frame_height;
+    int stride = n->last_frame_stride > 0 ? n->last_frame_stride : fw * 4;
+    const uint8_t *pixels = n->last_frame_bytes;
+    int sx = 0, sy = 0, sw = fw, sh = fh;
+    if (n->auto_crop_enabled && n->crop_w > 0 && n->crop_h > 0 &&
+        n->crop_x >= 0 && n->crop_y >= 0 &&
+        n->crop_x + n->crop_w <= fw && n->crop_y + n->crop_h <= fh) {
+        sx = n->crop_x;
+        sy = n->crop_y;
+        sw = n->crop_w;
+        sh = n->crop_h;
+    }
+    if (pixels && fw > 0 && fh > 0 && sw > 0 && sh > 0) {
+        blit_bgra_cropped_to_hdc(memDC, pixels, fw, fh, stride, sx, sy, sw, sh, out_w, out_h,
+                                 &n->crop_blit_buf, &n->crop_blit_cap);
+        rendered = 1;
+    }
+    LeaveCriticalSection(&n->lock);
+
+    if (rendered) {
+        GdiFlush();
+        memcpy(out_bgra, dib_bits, (size_t)out_w * (size_t)out_h * 4u);
+    }
+
+    SelectObject(memDC, oldBmp);
+    DeleteObject(dib);
+    DeleteDC(memDC);
+    if (screenDC) ReleaseDC(NULL, screenDC);
+    return rendered;
 }
 
 void ol_native_inject_frame(OLNative *n, const uint8_t *bgra, int width, int height, int stride) {
@@ -2214,7 +2344,6 @@ static HICON g_icon_large = NULL;
 
 static OLWinUICommandCallback g_gui_cb = NULL;
 static void *g_gui_ctx = NULL;
-static OLNative *g_video_native = NULL;
 static int g_is_session_mode = 0;
 static int g_is_fullscreen = 0;
 static int g_is_mini_mode = 0;
@@ -2619,6 +2748,8 @@ static LRESULT CALLBACK video_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 
         if (is_active && cw > 0 && ch > 0) {
             EnterCriticalSection(&n->lock);
+            n->widget_width = (double)cw;
+            n->widget_height = (double)ch;
             int fw = n->last_frame_width;
             int fh = n->last_frame_height;
             int stride = n->last_frame_stride > 0 ? n->last_frame_stride : fw * 4;
@@ -2633,40 +2764,8 @@ static LRESULT CALLBACK video_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 sh = n->crop_h;
             }
             if (pixels && fw > 0 && fh > 0 && sw > 0 && sh > 0) {
-                double scaleX = (double)cw / (double)sw;
-                double scaleY = (double)ch / (double)sh;
-                double scale = scaleX < scaleY ? scaleX : scaleY;
-                int dw = (int)(sw * scale);
-                int dh = (int)(sh * scale);
-                int dx = (cw - dw) / 2;
-                int dy = (ch - dh) / 2;
-
-                if (dy > 0) {
-                    RECT topBar = { 0, 0, cw, dy };
-                    RECT botBar = { 0, dy + dh, cw, ch };
-                    FillRect(hdc, &topBar, black);
-                    FillRect(hdc, &botBar, black);
-                }
-                if (dx > 0) {
-                    RECT leftBar = { 0, 0, dx, ch };
-                    RECT rightBar = { dx + dw, 0, cw, ch };
-                    FillRect(hdc, &leftBar, black);
-                    FillRect(hdc, &rightBar, black);
-                }
-
-                BITMAPINFO bmi;
-                ZeroMemory(&bmi, sizeof(bmi));
-                bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-                bmi.bmiHeader.biWidth = stride / 4;
-                bmi.bmiHeader.biHeight = -sh;
-                bmi.bmiHeader.biPlanes = 1;
-                bmi.bmiHeader.biBitCount = 32;
-                bmi.bmiHeader.biCompression = BI_RGB;
-
-                const uint8_t *src_rows = pixels + (size_t)sy * (size_t)stride;
-                SetStretchBltMode(hdc, HALFTONE);
-                SetBrushOrgEx(hdc, 0, 0, NULL);
-                StretchDIBits(hdc, dx, dy, dw, dh, sx, 0, sw, sh, src_rows, &bmi, DIB_RGB_COLORS, SRCCOPY);
+                blit_bgra_cropped_to_hdc(hdc, pixels, fw, fh, stride, sx, sy, sw, sh, cw, ch,
+                                         &n->crop_blit_buf, &n->crop_blit_cap);
                 painted = 1;
             }
             LeaveCriticalSection(&n->lock);
@@ -2961,6 +3060,12 @@ static void layout_main_window(HWND hwnd) {
         int vh = h - header - toolbar - footer;
         if (vh < 0) vh = 0;
         place(g_video_hwnd, sidebar, header + toolbar, w - sidebar, vh);
+        if (g_video_hwnd && g_video_native) {
+            RECT vrc = {0};
+            if (GetClientRect(g_video_hwnd, &vrc) && vrc.right > 0 && vrc.bottom > 0) {
+                ol_native_set_widget_size(g_video_native, (double)vrc.right, (double)vrc.bottom);
+            }
+        }
         SetRectEmpty(&g_connection_card);
     } else {
         int cardW = w - sidebar - 48;

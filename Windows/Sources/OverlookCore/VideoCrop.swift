@@ -76,11 +76,12 @@ public struct VideoCropRect: Equatable, Sendable {
     }
 }
 
-/// Detects solid/near-black pillarbox and letterbox bars around active video content.
+/// Detects solid/near-black side pillarbox resolution bars around active video content.
+/// Never crops top/bottom edges so dark status bars or docks inside portrait UI are preserved.
 public enum VideoBlackBarDetector {
-    public static let defaultLumaThreshold = 22
+    public static let defaultLumaThreshold = 14
 
-    /// Scans an RGBA8 or BGRA8 pixel buffer and returns the cropped active region,
+    /// Scans an RGBA8 or BGRA8 pixel buffer and returns the symmetrically cropped active region,
     /// or `nil` if the entire frame appears black (e.g. guest screen asleep).
     public static func detect(
         pixels: UnsafePointer<UInt8>,
@@ -91,23 +92,17 @@ public enum VideoBlackBarDetector {
         lumaThreshold: Int = defaultLumaThreshold
     ) -> VideoCropRect? {
         guard width >= 64, height >= 64, stride >= width * 4 else { return nil }
+        _ = isBGRA
 
-        let ySampleStep = max(2, height / 120)
-        let xSampleStep = max(2, width / 120)
+        let ySampleStep = max(1, height / 180)
         let minActiveSamples = 2
 
         @inline(__always)
         func isPixelActive(_ x: Int, _ y: Int) -> Bool {
             let offset = y * stride + x * 4
-            if isBGRA {
-                return Int(pixels[offset]) > lumaThreshold
-                    || Int(pixels[offset + 1]) > lumaThreshold
-                    || Int(pixels[offset + 2]) > lumaThreshold
-            } else {
-                return Int(pixels[offset]) > lumaThreshold
-                    || Int(pixels[offset + 1]) > lumaThreshold
-                    || Int(pixels[offset + 2]) > lumaThreshold
-            }
+            return Int(pixels[offset]) > lumaThreshold
+                || Int(pixels[offset + 1]) > lumaThreshold
+                || Int(pixels[offset + 2]) > lumaThreshold
         }
 
         func isColumnActive(_ x: Int) -> Bool {
@@ -123,19 +118,6 @@ public enum VideoBlackBarDetector {
             return false
         }
 
-        func isRowActive(_ y: Int, xStart: Int, xEnd: Int) -> Bool {
-            var count = 0
-            var x = xStart
-            while x <= xEnd {
-                if isPixelActive(x, y) {
-                    count += 1
-                    if count >= minActiveSamples { return true }
-                }
-                x += xSampleStep
-            }
-            return false
-        }
-
         var left = -1
         var x = 0
         while x < width {
@@ -143,7 +125,7 @@ public enum VideoBlackBarDetector {
                 left = x
                 break
             }
-            x += 2
+            x += 1
         }
         guard left >= 0 else { return nil }
 
@@ -154,83 +136,45 @@ public enum VideoBlackBarDetector {
                 right = x
                 break
             }
-            x -= 2
+            x -= 1
         }
         guard right > left else { return nil }
 
-        var top = -1
-        var y = 0
-        while y < height {
-            if isRowActive(y, xStart: left, xEnd: right) {
-                top = y
-                break
-            }
-            y += 2
+        // Symmetric outer pillarbox bar width with 2px outward pad, even-aligned.
+        let rawBar = min(left, width - 1 - right)
+        var sideBar = max(0, rawBar - 2) & ~1
+
+        // Only crop meaningful resolution pillarbox bars (>= 5% of frame width or >= 16 px).
+        let minBarX = max(16, (width * 5) / 100)
+        if sideBar < minBarX {
+            sideBar = 0
         }
-        guard top >= 0 else { return nil }
 
-        var bottom = -1
-        y = height - 1
-        while y >= top {
-            if isRowActive(y, xStart: left, xEnd: right) {
-                bottom = y
-                break
-            }
-            y -= 2
-        }
-        guard bottom > top else { return nil }
-
-        // Apply a small outward pad so anti-aliased UI edges aren't clipped.
-        left = max(0, left - 2)
-        top = max(0, top - 2)
-        right = min(width - 1, right + 2)
-        bottom = min(height - 1, bottom + 2)
-
-        // Snap negligible borders (<3% or <8px) back to the frame edge.
-        let minBarX = max(8, (width * 3) / 100)
-        let minBarY = max(8, (height * 3) / 100)
-        if left < minBarX { left = 0 }
-        if (width - 1 - right) < minBarX { right = width - 1 }
-        if top < minBarY { top = 0 }
-        if (height - 1 - bottom) < minBarY { bottom = height - 1 }
-
-        // Align to even pixel boundaries.
-        left = left & ~1
-        top = top & ~1
-        var rightExclusive = min(width, (right + 2) & ~1)
-        var bottomExclusive = min(height, (bottom + 2) & ~1)
-        if rightExclusive <= left { rightExclusive = width }
-        if bottomExclusive <= top { bottomExclusive = height }
-
-        let cropW = rightExclusive - left
-        let cropH = bottomExclusive - top
+        let cropW = width - sideBar * 2
         let minActiveW = max(64, width / 5)
-        let minActiveH = max(64, height / 5)
-        guard cropW >= minActiveW, cropH >= minActiveH else { return nil }
+        guard cropW >= minActiveW else { return nil }
 
         return VideoCropRect(
-            x: left,
-            y: top,
+            x: sideBar,
+            y: 0,
             width: cropW,
-            height: cropH,
+            height: height,
             frameWidth: width,
             frameHeight: height
         ).clamped()
     }
 }
 
-/// Smooths detected crop rectangles across frames with asymmetric hysteresis so UI transitions
-/// don't jitter while opening quickly if the guest reveals more content.
+/// Locks onto detected side pillarbox resolution bars using an expand-only monotonic high-water
+/// mark so dark-mode UI content inside the active screen never shrinks the viewport.
 public struct VideoCropStabilizer: Equatable, Sendable {
     public let tolerancePixels: Int
     public let requiredExpandSamples: Int
     public let requiredShrinkSamples: Int
 
     public private(set) var current: VideoCropRect?
-    private var pending: VideoCropRect?
-    private var pendingCount = 0
 
-    public init(tolerancePixels: Int = 8, requiredExpandSamples: Int = 2, requiredShrinkSamples: Int = 4) {
+    public init(tolerancePixels: Int = 8, requiredExpandSamples: Int = 1, requiredShrinkSamples: Int = 4) {
         self.tolerancePixels = max(0, tolerancePixels)
         self.requiredExpandSamples = max(1, requiredExpandSamples)
         self.requiredShrinkSamples = max(1, requiredShrinkSamples)
@@ -238,8 +182,6 @@ public struct VideoCropStabilizer: Equatable, Sendable {
 
     public mutating func reset() {
         current = nil
-        pending = nil
-        pendingCount = 0
     }
 
     @discardableResult
@@ -257,64 +199,61 @@ public struct VideoCropStabilizer: Equatable, Sendable {
 
         if let cur = current, cur.frameWidth != frameWidth || cur.frameHeight != frameHeight {
             current = nil
-            pending = nil
-            pendingCount = 0
         }
 
-        guard let candidate = rawCandidate?.clamped(),
-              candidate.frameWidth == frameWidth,
-              candidate.frameHeight == frameHeight else {
-            // Transient black/sleep frame: keep the existing crop if one is established.
+        guard let rawCandidate else {
+            // Transient black/sleep frame: keep established crop, or stay unlocked until content appears.
             if let cur = current {
                 return (cur, false)
             }
-            let full = VideoCropRect.full(width: frameWidth, height: frameHeight)
-            current = full
-            return (full, true)
+            return (.full(width: frameWidth, height: frameHeight), false)
         }
+
+        let clamped = rawCandidate.clamped()
+        guard clamped.frameWidth == frameWidth, clamped.frameHeight == frameHeight else {
+            if let cur = current {
+                return (cur, false)
+            }
+            return (.full(width: frameWidth, height: frameHeight), false)
+        }
+
+        // Normalize to symmetric side-only crop with y = 0 and full height.
+        let rightBar = max(0, frameWidth - (clamped.x + clamped.width))
+        var candBar = max(0, min(clamped.x, rightBar)) & ~1
+        let minBarX = max(16, (frameWidth * 5) / 100)
+        if candBar < minBarX {
+            candBar = 0
+        }
+        let normalizedW = frameWidth - candBar * 2
+        let minActiveW = max(64, frameWidth / 5)
+        guard normalizedW >= minActiveW else {
+            if let cur = current {
+                return (cur, false)
+            }
+            return (.full(width: frameWidth, height: frameHeight), false)
+        }
+
+        let normalized = VideoCropRect(
+            x: candBar,
+            y: 0,
+            width: normalizedW,
+            height: frameHeight,
+            frameWidth: frameWidth,
+            frameHeight: frameHeight
+        )
 
         guard let cur = current else {
-            current = candidate
-            pending = nil
-            pendingCount = 0
-            return (candidate, true)
+            current = normalized
+            return (normalized, true)
         }
 
-        if isWithinTolerance(candidate, cur) {
-            pending = nil
-            pendingCount = 0
-            return (cur, false)
-        }
-
-        let isExpanding = candidate.x < cur.x ||
-            candidate.y < cur.y ||
-            (candidate.x + candidate.width) > (cur.x + cur.width) ||
-            (candidate.y + candidate.height) > (cur.y + cur.height)
-
-        let needed = isExpanding ? requiredExpandSamples : requiredShrinkSamples
-
-        if let p = pending, isWithinTolerance(candidate, p) {
-            pendingCount += 1
-        } else {
-            pending = candidate
-            pendingCount = 1
-        }
-
-        if pendingCount >= needed {
-            current = candidate
-            pending = nil
-            pendingCount = 0
-            return (candidate, true)
+        let curBar = cur.x
+        if candBar < curBar {
+            current = normalized
+            return (normalized, true)
         }
 
         return (cur, false)
-    }
-
-    private func isWithinTolerance(_ a: VideoCropRect, _ b: VideoCropRect) -> Bool {
-        abs(a.x - b.x) <= tolerancePixels &&
-            abs(a.y - b.y) <= tolerancePixels &&
-            abs(a.width - b.width) <= tolerancePixels &&
-            abs(a.height - b.height) <= tolerancePixels
     }
 }
 

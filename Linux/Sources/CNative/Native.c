@@ -34,6 +34,8 @@ struct OLNative {
     int last_frame_width, last_frame_height, last_frame_stride;
     gboolean auto_crop_enabled;
     int crop_x, crop_y, crop_w, crop_h;
+    gboolean crop_locked;
+    int crop_frame_w, crop_frame_h;
     int pending_crop_x, pending_crop_y, pending_crop_w, pending_crop_h, pending_crop_count;
     int crop_scan_counter;
     int rendered_frames_window;
@@ -45,13 +47,12 @@ struct OLNative {
 static int detect_rgba_black_bars(const guint8 *rgba, int w, int h, int stride,
                                   int *ox, int *oy, int *ow, int *oh) {
     if (!rgba || w < 64 || h < 64 || stride < w * 4) return 0;
-    const int threshold = 22;
+    const int threshold = 14;
     const int min_samples = 2;
-    int y_step = h / 120; if (y_step < 2) y_step = 2;
-    int x_step = w / 120; if (x_step < 2) x_step = 2;
+    int y_step = h / 180; if (y_step < 1) y_step = 1;
 
     int left = -1;
-    for (int x = 0; x < w; x += 2) {
+    for (int x = 0; x < w; x++) {
         int count = 0;
         for (int y = 0; y < h; y += y_step) {
             const guint8 *p = rgba + (gsize)y * (gsize)stride + (gsize)x * 4;
@@ -64,7 +65,7 @@ static int detect_rgba_black_bars(const guint8 *rgba, int w, int h, int stride,
     if (left < 0) return 0;
 
     int right = -1;
-    for (int x = w - 1; x >= left; x -= 2) {
+    for (int x = w - 1; x >= left; x--) {
         int count = 0;
         for (int y = 0; y < h; y += y_step) {
             const guint8 *p = rgba + (gsize)y * (gsize)stride + (gsize)x * 4;
@@ -76,137 +77,89 @@ static int detect_rgba_black_bars(const guint8 *rgba, int w, int h, int stride,
     }
     if (right <= left) return 0;
 
-    int top = -1;
-    for (int y = 0; y < h; y += 2) {
-        int count = 0;
-        const guint8 *row = rgba + (gsize)y * (gsize)stride;
-        for (int x = left; x <= right; x += x_step) {
-            const guint8 *p = row + (gsize)x * 4;
-            if (p[0] > threshold || p[1] > threshold || p[2] > threshold) {
-                if (++count >= min_samples) { top = y; break; }
-            }
-        }
-        if (top >= 0) break;
-    }
-    if (top < 0) return 0;
+    int raw_bar = left < (w - 1 - right) ? left : (w - 1 - right);
+    int side_bar = raw_bar > 2 ? raw_bar - 2 : 0;
+    side_bar &= ~1;
 
-    int bottom = -1;
-    for (int y = h - 1; y >= top; y -= 2) {
-        int count = 0;
-        const guint8 *row = rgba + (gsize)y * (gsize)stride;
-        for (int x = left; x <= right; x += x_step) {
-            const guint8 *p = row + (gsize)x * 4;
-            if (p[0] > threshold || p[1] > threshold || p[2] > threshold) {
-                if (++count >= min_samples) { bottom = y; break; }
-            }
-        }
-        if (bottom >= 0) break;
-    }
-    if (bottom <= top) return 0;
+    int min_bar_x = (w * 5) / 100; if (min_bar_x < 16) min_bar_x = 16;
+    if (side_bar < min_bar_x) side_bar = 0;
 
-    left = left > 2 ? left - 2 : 0;
-    top = top > 2 ? top - 2 : 0;
-    right = (right + 2 < w) ? right + 2 : (w - 1);
-    bottom = (bottom + 2 < h) ? bottom + 2 : (h - 1);
-
-    int min_bar_x = (w * 3) / 100; if (min_bar_x < 8) min_bar_x = 8;
-    int min_bar_y = (h * 3) / 100; if (min_bar_y < 8) min_bar_y = 8;
-    if (left < min_bar_x) left = 0;
-    if ((w - 1 - right) < min_bar_x) right = w - 1;
-    if (top < min_bar_y) top = 0;
-    if ((h - 1 - bottom) < min_bar_y) bottom = h - 1;
-
-    left &= ~1;
-    top &= ~1;
-    int right_ex = (right + 2) & ~1; if (right_ex > w) right_ex = w;
-    int bottom_ex = (bottom + 2) & ~1; if (bottom_ex > h) bottom_ex = h;
-    if (right_ex <= left) right_ex = w;
-    if (bottom_ex <= top) bottom_ex = h;
-
-    int cw = right_ex - left;
-    int ch = bottom_ex - top;
+    int cw = w - side_bar * 2;
     int min_w = w / 5; if (min_w < 64) min_w = 64;
-    int min_h = h / 5; if (min_h < 64) min_h = 64;
-    if (cw < min_w || ch < min_h) return 0;
+    if (cw < min_w) return 0;
 
-    *ox = left; *oy = top; *ow = cw; *oh = ch;
+    *ox = side_bar; *oy = 0; *ow = cw; *oh = h;
     return 1;
-}
-
-static gboolean crop_within_tol(int x1, int y1, int w1, int h1, int x2, int y2, int w2, int h2) {
-    const int tol = 8;
-    return abs(x1 - x2) <= tol && abs(y1 - y2) <= tol &&
-           abs(w1 - w2) <= tol && abs(h1 - h2) <= tol;
 }
 
 static gboolean update_crop_for_frame(OLNative *n, gboolean force_scan) {
     if (!n || !n->last_frame_bytes || n->last_frame_width <= 0 || n->last_frame_height <= 0) return FALSE;
     int w = n->last_frame_width, h = n->last_frame_height, stride = n->last_frame_stride;
-    if (!n->auto_crop_enabled || n->crop_w <= 0 || n->crop_h <= 0 ||
-        n->crop_x + n->crop_w > w || n->crop_y + n->crop_h > h) {
+    if (!n->auto_crop_enabled) {
         gboolean changed = (n->crop_x != 0 || n->crop_y != 0 || n->crop_w != w || n->crop_h != h);
         n->crop_x = 0; n->crop_y = 0; n->crop_w = w; n->crop_h = h;
+        n->crop_locked = FALSE;
+        n->crop_frame_w = w; n->crop_frame_h = h;
         n->pending_crop_count = 0;
-        if (!n->auto_crop_enabled) return changed;
+        return changed;
+    }
+
+    gboolean res_changed = (n->crop_frame_w != w || n->crop_frame_h != h);
+    if (res_changed || n->crop_w <= 0 || n->crop_h <= 0 ||
+        n->crop_x + n->crop_w > w || n->crop_y + n->crop_h > h) {
+        n->crop_locked = FALSE;
+        n->crop_frame_w = w; n->crop_frame_h = h;
+        n->crop_x = 0; n->crop_y = 0; n->crop_w = w; n->crop_h = h;
+        n->pending_crop_count = 0;
     }
 
     n->crop_scan_counter++;
-    if (!force_scan && (n->crop_scan_counter % 8) != 1 && n->crop_w > 0) return FALSE;
+    if (!force_scan && n->crop_locked && (n->crop_scan_counter % 8) != 1) return res_changed;
 
     gsize sz = 0;
     const guint8 *rgba = g_bytes_get_data(n->last_frame_bytes, &sz);
     int cx = 0, cy = 0, cw = w, ch = h;
     if (!rgba || sz < (gsize)stride * (gsize)h || !detect_rgba_black_bars(rgba, w, h, stride, &cx, &cy, &cw, &ch)) {
-        return FALSE;
+        return res_changed;
     }
 
-    if (n->crop_w == w && n->crop_h == h && n->crop_x == 0 && n->crop_y == 0 && n->pending_crop_count == 0 && force_scan) {
-        if (cx != 0 || cy != 0 || cw != w || ch != h) {
-            n->crop_x = cx; n->crop_y = cy; n->crop_w = cw; n->crop_h = ch;
-            return TRUE;
-        }
-        return FALSE;
-    }
-
-    if (crop_within_tol(cx, cy, cw, ch, n->crop_x, n->crop_y, n->crop_w, n->crop_h)) {
+    if (!n->crop_locked) {
+        gboolean changed = (cx != n->crop_x || cy != n->crop_y || cw != n->crop_w || ch != n->crop_h);
+        n->crop_x = cx; n->crop_y = 0; n->crop_w = cw; n->crop_h = h;
+        n->crop_locked = TRUE;
         n->pending_crop_count = 0;
-        return FALSE;
+        return changed || res_changed;
     }
 
-    gboolean expanding = (cx < n->crop_x || cy < n->crop_y ||
-                          (cx + cw) > (n->crop_x + n->crop_w) ||
-                          (cy + ch) > (n->crop_y + n->crop_h));
-    int needed = expanding ? 2 : 4;
-    if (force_scan && n->crop_x == 0 && n->crop_y == 0 && n->crop_w == w && n->crop_h == h) {
-        needed = 1;
-    }
-
-    if (n->pending_crop_count > 0 &&
-        crop_within_tol(cx, cy, cw, ch, n->pending_crop_x, n->pending_crop_y, n->pending_crop_w, n->pending_crop_h)) {
-        n->pending_crop_count++;
-    } else {
-        n->pending_crop_x = cx; n->pending_crop_y = cy; n->pending_crop_w = cw; n->pending_crop_h = ch;
-        n->pending_crop_count = 1;
-    }
-
-    if (n->pending_crop_count >= needed) {
-        n->crop_x = cx; n->crop_y = cy; n->crop_w = cw; n->crop_h = ch;
+    // Expand-only monotonic high-water mark: expand immediately if active content widens,
+    // never shrink inward during dark-mode screens.
+    if (cx < n->crop_x) {
+        n->crop_x = cx; n->crop_y = 0; n->crop_w = cw; n->crop_h = h;
         n->pending_crop_count = 0;
         return TRUE;
     }
-    return FALSE;
+
+    return res_changed;
 }
 
 static void update_picture_texture(OLNative *n) {
     if (!n || !n->picture || !n->last_frame_bytes || n->last_frame_width <= 0 || n->last_frame_height <= 0) return;
     if (n->auto_crop_enabled && n->crop_w > 0 && n->crop_h > 0 &&
         (n->crop_x > 0 || n->crop_y > 0 || n->crop_w < n->last_frame_width || n->crop_h < n->last_frame_height)) {
-        gsize total = g_bytes_get_size(n->last_frame_bytes);
-        gsize offset = (gsize)n->crop_y * (gsize)n->last_frame_stride + (gsize)n->crop_x * 4;
-        gsize need = (gsize)(n->crop_h - 1) * (gsize)n->last_frame_stride + (gsize)n->crop_w * 4;
-        if (offset + need <= total) {
-            GBytes *sub = g_bytes_new_from_bytes(n->last_frame_bytes, offset, total - offset);
-            GdkTexture *texture = gdk_memory_texture_new(n->crop_w, n->crop_h, GDK_MEMORY_R8G8B8A8, sub, n->last_frame_stride);
+        gsize total = 0;
+        const guint8 *raw = g_bytes_get_data(n->last_frame_bytes, &total);
+        gsize row_bytes = (gsize)n->crop_w * 4;
+        gsize last_row_offset = (gsize)(n->crop_y + n->crop_h - 1) * (gsize)n->last_frame_stride +
+                                (gsize)n->crop_x * 4 + row_bytes;
+        if (raw && last_row_offset <= total) {
+            guint8 *cropped = g_malloc(row_bytes * (gsize)n->crop_h);
+            for (int row = 0; row < n->crop_h; row++) {
+                const guint8 *src_row = raw + (gsize)(n->crop_y + row) * (gsize)n->last_frame_stride +
+                                        (gsize)n->crop_x * 4;
+                memcpy(cropped + (gsize)row * row_bytes, src_row, row_bytes);
+            }
+            GBytes *sub = g_bytes_new_take(cropped, row_bytes * (gsize)n->crop_h);
+            GdkTexture *texture = gdk_memory_texture_new(n->crop_w, n->crop_h, GDK_MEMORY_R8G8B8A8, sub, (gsize)row_bytes);
             g_bytes_unref(sub);
             gtk_picture_set_paintable(GTK_PICTURE(n->picture), GDK_PAINTABLE(texture));
             g_object_unref(texture);
@@ -705,6 +658,7 @@ void ol_native_geometry(OLNative *n, double *width, double *height, double *vide
 void ol_native_set_auto_crop(OLNative *n, int enabled) {
     if (!n) return;
     n->auto_crop_enabled = enabled ? TRUE : FALSE;
+    n->crop_locked = FALSE;
     n->crop_scan_counter = 0;
     n->pending_crop_count = 0;
     if (n->last_frame_width > 0 && n->last_frame_height > 0) {

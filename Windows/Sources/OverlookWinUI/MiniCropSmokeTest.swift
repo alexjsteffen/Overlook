@@ -77,6 +77,110 @@ func runMiniCropSmokeTest() throws {
     try require(abs(crop.width - activeW) <= 10, "Detected crop.width=\(crop.width) expected ~\(activeW)")
     try require(crop.height == fh, "Detected crop.height=\(crop.height) expected \(fh)")
 
+    // 2b. Verify dark-mode UI (black top/bottom bars + pure black left side + #121212 surface)
+    // NEVER shrinks the locked side crop or crops vertically.
+    var darkBgra = [UInt8](repeating: 0, count: fw * fh * 4)
+    for y in 0..<fh {
+        for x in 0..<fw {
+            let idx = (y * fw + x) * 4
+            let inDarkPanel = x >= activeX + 180 && x < activeX + activeW && y >= 90 && y < fh - 90
+            let val: UInt8 = inDarkPanel ? 18 : 4
+            darkBgra[idx] = val
+            darkBgra[idx + 1] = val
+            darkBgra[idx + 2] = val
+            darkBgra[idx + 3] = 255
+        }
+    }
+    for _ in 0..<8 {
+        session.injectTestFrame(bgra: darkBgra, width: fw, height: fh, stride: fw * 4)
+    }
+    let afterDark = session.activeCropRect
+    try require(afterDark == crop, "Dark-mode UI must not shrink or shift crop (before=\(crop), after=\(String(describing: afterDark)))")
+
+    // 2c. Verify wider active content immediately expands crop outward, then reset back to portrait crop for pointer test.
+    var widerBgra = [UInt8](repeating: 0, count: fw * fh * 4)
+    for y in 0..<fh {
+        for x in 0..<fw {
+            let idx = (y * fw + x) * 4
+            let inWider = x >= 460 && x < 1460
+            widerBgra[idx] = inWider ? 200 : 4
+            widerBgra[idx + 1] = inWider ? 200 : 4
+            widerBgra[idx + 2] = inWider ? 200 : 4
+            widerBgra[idx + 3] = 255
+        }
+    }
+    session.injectTestFrame(bgra: widerBgra, width: fw, height: fh, stride: fw * 4)
+    guard let expandedCrop = session.activeCropRect, expandedCrop.x < crop.x, expandedCrop.width > crop.width else {
+        throw NSError(domain: "MiniCropSmokeTest", code: 4, userInfo: [NSLocalizedDescriptionKey: "Expanding active content should widen crop outward"])
+    }
+    // Reset lock via toggle off/on on portrait marker frame for GDI pixel accuracy check.
+    registry.handleNativeCommand("toggle-crop", index: 0)
+    var markerBgra = bgra
+    let markers: [(fx: Int, fy: Int, b: UInt8, g: UInt8, r: UInt8)] = [
+        (activeX + activeW / 2, fh / 2, 0, 0, 255),
+        (activeX + 40, 60, 0, 255, 0),
+        (activeX + activeW - 40, 60, 255, 0, 0),
+        (activeX + 40, fh - 60, 0, 255, 255),
+        (activeX + activeW - 40, fh - 60, 255, 0, 255)
+    ]
+    for m in markers {
+        for dy in -5...5 {
+            for dx in -5...5 {
+                let px = m.fx + dx, py = m.fy + dy
+                if px >= 0, px < fw, py >= 0, py < fh {
+                    let idx = (py * fw + px) * 4
+                    markerBgra[idx] = m.b
+                    markerBgra[idx + 1] = m.g
+                    markerBgra[idx + 2] = m.r
+                    markerBgra[idx + 3] = 255
+                }
+            }
+        }
+    }
+    session.injectTestFrame(bgra: markerBgra, width: fw, height: fh, stride: fw * 4)
+    registry.handleNativeCommand("toggle-crop", index: 0)
+    guard let verifiedCrop = session.activeCropRect, verifiedCrop.isCropped else {
+        throw NSError(domain: "MiniCropSmokeTest", code: 5, userInfo: [NSLocalizedDescriptionKey: "Failed to lock portrait marker crop"])
+    }
+
+    // 2d. Verify real GDI StretchDIBits pixel alignment at both 300x540 and 800x600 viewports.
+    for (outW, outH) in [(300, 540), (800, 600)] {
+        guard let preview = session.renderCroppedPreview(width: outW, height: outH) else {
+            throw NSError(domain: "MiniCropSmokeTest", code: 6, userInfo: [NSLocalizedDescriptionKey: "renderCroppedPreview failed for \(outW)x\(outH)"])
+        }
+
+        for m in markers {
+            var sumX = 0.0, sumY = 0.0, count = 0.0
+            for y in 0..<outH {
+                for x in 0..<outW {
+                    let idx = (y * outW + x) * 4
+                    let b = Int(preview[idx]), g = Int(preview[idx + 1]), r = Int(preview[idx + 2])
+                    let db = abs(b - Int(m.b)), dg = abs(g - Int(m.g)), dr = abs(r - Int(m.r))
+                    if db <= 25 && dg <= 25 && dr <= 25 {
+                        sumX += Double(x) + 0.5
+                        sumY += Double(y) + 0.5
+                        count += 1.0
+                    }
+                }
+            }
+            try require(count >= 1.0, "Marker (\(m.fx),\(m.fy)) not found in GDI rendered \(outW)x\(outH) buffer")
+            let vx = sumX / count
+            let vy = sumY / count
+            guard let mapped = VideoGeometry.absolute(
+                x: vx, y: vy,
+                widgetWidth: Double(outW), widgetHeight: Double(outH),
+                videoWidth: Double(fw), videoHeight: Double(fh),
+                crop: verifiedCrop
+            ) else {
+                throw NSError(domain: "MiniCropSmokeTest", code: 6, userInfo: [NSLocalizedDescriptionKey: "VideoGeometry.absolute returned nil for (\(vx),\(vy))"])
+            }
+            let recoveredX = ((Double(mapped.x) / 32767.0) + 1.0) * 0.5 * Double(fw)
+            let recoveredY = ((Double(mapped.y) / 32767.0) + 1.0) * 0.5 * Double(fh)
+            try require(abs(recoveredX - Double(m.fx)) <= 3.0 && abs(recoveredY - Double(m.fy)) <= 3.0,
+                        "GDI pointer mismatch at \(outW)x\(outH): expected=(\(m.fx),\(m.fy)) got=(\(recoveredX),\(recoveredY)) from viewport (\(vx),\(vy))")
+        }
+    }
+
     // 3. Enter Mini Mode and verify window shrinks below normal 800px minimum to portrait width.
     var normalW: Int32 = 0, normalH: Int32 = 0
     ol_win_gui_get_window_size(&normalW, &normalH)

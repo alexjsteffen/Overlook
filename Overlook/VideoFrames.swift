@@ -157,26 +157,27 @@ struct VideoCropRect: Equatable, Sendable {
     func effectiveSize(for videoSize: CGSize) -> CGSize {
         guard isCropped, videoSize.width > 0, videoSize.height > 0 else { return videoSize }
         return CGSize(
-            width: max(1, (videoSize.width * width).rounded()),
-            height: max(1, (videoSize.height * height).rounded())
+            width: max(1, videoSize.width * width),
+            height: max(1, videoSize.height * height)
         )
     }
 }
 
-/// Detects dark pillarbox / letterbox bars on decoded WebRTC frames with asymmetric hysteresis.
+/// Detects dark side pillarbox resolution bars on decoded WebRTC frames using an expand-only
+/// monotonic high-water mark so dark-mode UI surfaces inside the active screen never shrink it.
 final class VideoBlackBarDetector: @unchecked Sendable {
     private let lock = NSLock()
     private var scanCounter = 0
+    private var lockedResolution: (fw: Int, fh: Int)?
+    private var lockedSideBar: Int?
     private var currentPixels: (x: Int, y: Int, w: Int, h: Int, fw: Int, fh: Int)?
-    private var pendingPixels: (x: Int, y: Int, w: Int, h: Int, fw: Int, fh: Int)?
-    private var pendingCount = 0
 
     func reset() {
         lock.withLock {
             scanCounter = 0
+            lockedResolution = nil
+            lockedSideBar = nil
             currentPixels = nil
-            pendingPixels = nil
-            pendingCount = 0
         }
     }
 
@@ -189,7 +190,7 @@ final class VideoBlackBarDetector: @unchecked Sendable {
     #if canImport(WebRTC)
     func considerFrame(_ frame: RTCVideoFrame) -> VideoCropRect? {
         let shouldScan = lock.withLock { () -> Bool in
-            let force = (scanCounter == 0)
+            let force = (scanCounter == 0 || lockedSideBar == nil)
             scanCounter += 1
             return force || (scanCounter % 8 == 1)
         }
@@ -205,7 +206,7 @@ final class VideoBlackBarDetector: @unchecked Sendable {
                 width: Int(i420.width),
                 height: Int(i420.height),
                 bytesPerRow: Int(i420.strideY),
-                threshold: 28
+                threshold: 22
             )
         }
 
@@ -214,10 +215,10 @@ final class VideoBlackBarDetector: @unchecked Sendable {
             let fh = detected?.fh ?? Int(frame.height)
             guard fw > 0, fh > 0 else { return nil }
 
-            if let cur = currentPixels, cur.fw != fw || cur.fh != fh {
+            if let res = lockedResolution, res.fw != fw || res.fh != fh {
+                lockedResolution = nil
+                lockedSideBar = nil
                 currentPixels = nil
-                pendingPixels = nil
-                pendingCount = 0
             }
 
             guard let candidate = detected else {
@@ -228,37 +229,22 @@ final class VideoBlackBarDetector: @unchecked Sendable {
                 return nil
             }
 
-            guard let cur = currentPixels else {
+            guard let locked = lockedSideBar, let cur = currentPixels else {
+                lockedResolution = (fw, fh)
+                lockedSideBar = candidate.x
                 currentPixels = candidate
-                pendingPixels = nil
-                pendingCount = 0
                 return Self.toNormalized(candidate)
             }
 
-            if Self.withinTolerance(candidate, cur) {
-                pendingPixels = nil
-                pendingCount = 0
-                return nil
-            }
-
-            let expanding = candidate.x < cur.x || candidate.y < cur.y ||
-                (candidate.x + candidate.w) > (cur.x + cur.w) ||
-                (candidate.y + candidate.h) > (cur.y + cur.h)
-            let needed = expanding ? 2 : 4
-
-            if let p = pendingPixels, Self.withinTolerance(candidate, p) {
-                pendingCount += 1
-            } else {
-                pendingPixels = candidate
-                pendingCount = 1
-            }
-
-            if pendingCount >= needed {
+            // Expand-only monotonic high-water mark: expand immediately if active content widens,
+            // never shrink inward during dark-mode screens.
+            if candidate.x < locked {
+                lockedSideBar = candidate.x
                 currentPixels = candidate
-                pendingPixels = nil
-                pendingCount = 0
                 return Self.toNormalized(candidate)
             }
+
+            _ = cur
             return nil
         }
     }
@@ -278,7 +264,7 @@ final class VideoBlackBarDetector: @unchecked Sendable {
             }
             let isFullRange = (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
                                fmt == kCVPixelFormatType_420YpCbCr8PlanarFullRange)
-            return Self.detectLumaPlane(baseAddress: ptr, width: w, height: h, bytesPerRow: stride, threshold: isFullRange ? 22 : 28)
+            return Self.detectLumaPlane(baseAddress: ptr, width: w, height: h, bytesPerRow: stride, threshold: isFullRange ? 14 : 22)
         } else {
             let w = CVPixelBufferGetWidth(pb)
             let h = CVPixelBufferGetHeight(pb)
@@ -287,7 +273,7 @@ final class VideoBlackBarDetector: @unchecked Sendable {
                 return nil
             }
             let skipAlphaLeading = (fmt == kCVPixelFormatType_32ARGB)
-            return Self.detectRGB32(baseAddress: ptr, width: w, height: h, bytesPerRow: stride, skipAlphaLeading: skipAlphaLeading, threshold: 22)
+            return Self.detectRGB32(baseAddress: ptr, width: w, height: h, bytesPerRow: stride, skipAlphaLeading: skipAlphaLeading, threshold: 14)
         }
     }
 
@@ -325,8 +311,7 @@ final class VideoBlackBarDetector: @unchecked Sendable {
         height: Int,
         isActive: (Int, Int) -> Bool
     ) -> (x: Int, y: Int, w: Int, h: Int, fw: Int, fh: Int)? {
-        let yStep = max(2, height / 120)
-        let xStep = max(2, width / 120)
+        let yStep = max(1, height / 180)
         let minSamples = 2
 
         func colActive(_ x: Int) -> Bool {
@@ -342,24 +327,11 @@ final class VideoBlackBarDetector: @unchecked Sendable {
             return false
         }
 
-        func rowActive(_ y: Int, from left: Int, to right: Int) -> Bool {
-            var count = 0
-            var x = left
-            while x <= right {
-                if isActive(x, y) {
-                    count += 1
-                    if count >= minSamples { return true }
-                }
-                x += xStep
-            }
-            return false
-        }
-
         var left = -1
         var x = 0
         while x < width {
             if colActive(x) { left = x; break }
-            x += 2
+            x += 1
         }
         guard left >= 0 else { return nil }
 
@@ -367,56 +339,18 @@ final class VideoBlackBarDetector: @unchecked Sendable {
         x = width - 1
         while x >= left {
             if colActive(x) { right = x; break }
-            x -= 2
+            x -= 1
         }
         guard right > left else { return nil }
 
-        var top = -1
-        var y = 0
-        while y < height {
-            if rowActive(y, from: left, to: right) { top = y; break }
-            y += 2
-        }
-        guard top >= 0 else { return nil }
+        let rawBar = min(left, width - 1 - right)
+        var sideBar = max(0, rawBar - 2) & ~1
+        let minBarX = max(16, (width * 5) / 100)
+        if sideBar < minBarX { sideBar = 0 }
 
-        var bottom = -1
-        y = height - 1
-        while y >= top {
-            if rowActive(y, from: left, to: right) { bottom = y; break }
-            y -= 2
-        }
-        guard bottom > top else { return nil }
-
-        left = max(0, left - 2)
-        top = max(0, top - 2)
-        right = min(width - 1, right + 2)
-        bottom = min(height - 1, bottom + 2)
-
-        let minBarX = max(8, (width * 3) / 100)
-        let minBarY = max(8, (height * 3) / 100)
-        if left < minBarX { left = 0 }
-        if (width - 1 - right) < minBarX { right = width - 1 }
-        if top < minBarY { top = 0 }
-        if (height - 1 - bottom) < minBarY { bottom = height - 1 }
-
-        left &= ~1
-        top &= ~1
-        var rightEx = min(width, (right + 2) & ~1)
-        var bottomEx = min(height, (bottom + 2) & ~1)
-        if rightEx <= left { rightEx = width }
-        if bottomEx <= top { bottomEx = height }
-
-        let cw = rightEx - left
-        let ch = bottomEx - top
-        guard cw >= max(64, width / 5), ch >= max(64, height / 5) else { return nil }
-        return (left, top, cw, ch, width, height)
-    }
-
-    private static func withinTolerance(
-        _ a: (x: Int, y: Int, w: Int, h: Int, fw: Int, fh: Int),
-        _ b: (x: Int, y: Int, w: Int, h: Int, fw: Int, fh: Int)
-    ) -> Bool {
-        abs(a.x - b.x) <= 8 && abs(a.y - b.y) <= 8 && abs(a.w - b.w) <= 8 && abs(a.h - b.h) <= 8
+        let cw = width - sideBar * 2
+        guard cw >= max(64, width / 5) else { return nil }
+        return (sideBar, 0, cw, height, width, height)
     }
 
     private static func toNormalized(_ p: (x: Int, y: Int, w: Int, h: Int, fw: Int, fh: Int)) -> VideoCropRect {

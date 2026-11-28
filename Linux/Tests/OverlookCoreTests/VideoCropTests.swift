@@ -41,7 +41,7 @@ final class VideoCropTests: XCTestCase {
 
     func testDetectsPortraitPhoneInside1080pFrameWithNoise() {
         let width = 1920, height = 1080
-        var buf = makeFrame(width: width, height: height, activeRect: (660, 0, 600, 1080), isBGRA: true, barValue: 14)
+        var buf = makeFrame(width: width, height: height, activeRect: (660, 0, 600, 1080), isBGRA: true, barValue: 8)
         // Add isolated single-pixel H.264 artifacts in left black bar
         buf[(100 * width + 100) * 4 + 2] = 180
         buf[(500 * width + 220) * 4 + 1] = 150
@@ -58,15 +58,29 @@ final class VideoCropTests: XCTestCase {
         XCTAssertNotNil(crop)
         guard let crop else { return }
         XCTAssertTrue(crop.isCropped)
-        XCTAssertLessThanOrEqual(abs(crop.x - 660), 6)
+        XCTAssertLessThanOrEqual(abs(crop.x - 660), 4)
         XCTAssertEqual(crop.y, 0)
-        XCTAssertLessThanOrEqual(abs(crop.width - 600), 10)
+        XCTAssertLessThanOrEqual(abs(crop.width - 600), 8)
         XCTAssertEqual(crop.height, 1080)
     }
 
-    func testDetectsLetterboxedBarsTopAndBottom() {
-        let width = 1280, height = 720
-        let buf = makeFrame(width: width, height: height, activeRect: (0, 120, 1280, 480), isBGRA: false, barValue: 8)
+    func testDarkModeTopBottomAndAsymmetricDarkEdgesNeverCropPortraitUI() {
+        let width = 1920, height = 1080
+        // Simulate portrait phone x=660..<1260 with:
+        // - pure black top status bar (y=0..<80) and bottom dock (y=980..<1080)
+        // - pure black left half inside phone UI (x=660..<860), dark-mode #121212 on x=860..<1260
+        var buf = makeFrame(width: width, height: height, activeRect: nil, isBGRA: false, barValue: 4)
+        for y in 80..<980 {
+            for x in 860..<1260 {
+                let idx = (y * width + x) * 4
+                buf[idx] = 18
+                buf[idx + 1] = 18
+                buf[idx + 2] = 18
+                buf[idx + 3] = 255
+            }
+        }
+        // Dark-mode edge on the right side (x=1258..1259) establishes true right outer boundary;
+        // symmetric detector must mirror right bar (1920 - 1260 = 660) to left (660) and preserve full height!
         let crop = buf.withUnsafeBufferPointer { ptr in
             VideoBlackBarDetector.detect(
                 pixels: ptr.baseAddress!,
@@ -78,15 +92,15 @@ final class VideoCropTests: XCTestCase {
         }
         XCTAssertNotNil(crop)
         guard let crop else { return }
-        XCTAssertEqual(crop.x, 0)
-        XCTAssertEqual(crop.width, 1280)
-        XCTAssertLessThanOrEqual(abs(crop.y - 120), 6)
-        XCTAssertLessThanOrEqual(abs(crop.height - 480), 10)
+        XCTAssertEqual(crop.y, 0)
+        XCTAssertEqual(crop.height, 1080)
+        XCTAssertLessThanOrEqual(crop.x, 660)
+        XCTAssertGreaterThanOrEqual(crop.x + crop.width, 1260)
     }
 
     func testTinyBorderSnapsToFullFrame() {
         let width = 1280, height = 720
-        let buf = makeFrame(width: width, height: height, activeRect: (6, 4, 1268, 712), isBGRA: true, barValue: 0)
+        let buf = makeFrame(width: width, height: height, activeRect: (12, 0, 1256, 720), isBGRA: true, barValue: 0)
         let crop = buf.withUnsafeBufferPointer { ptr in
             VideoBlackBarDetector.detect(
                 pixels: ptr.baseAddress!,
@@ -100,7 +114,7 @@ final class VideoCropTests: XCTestCase {
         XCTAssertFalse(crop?.isCropped ?? true)
     }
 
-    func testAllBlackFrameReturnsNilAndStabilizerRetainsCrop() {
+    func testStabilizerIsExpandOnlyAndIgnoresDarkModeShrinkage() {
         let width = 1920, height = 1080
         let black = makeFrame(width: width, height: height, activeRect: nil, isBGRA: true, barValue: 4)
         let detected = black.withUnsafeBufferPointer { ptr in
@@ -109,6 +123,11 @@ final class VideoCropTests: XCTestCase {
         XCTAssertNil(detected)
 
         var stabilizer = VideoCropStabilizer()
+        // Initial all-black frames should NOT lock to uncropped full width.
+        let initialSleep = stabilizer.update(candidate: nil, frameWidth: width, frameHeight: height)
+        XCTAssertFalse(initialSleep.changed)
+        XCTAssertNil(stabilizer.current)
+
         let phone = VideoCropRect(x: 660, y: 0, width: 600, height: 1080, frameWidth: width, frameHeight: height)
         let first = stabilizer.update(candidate: phone, frameWidth: width, frameHeight: height)
         XCTAssertTrue(first.changed)
@@ -118,20 +137,25 @@ final class VideoCropTests: XCTestCase {
         XCTAssertFalse(duringSleep.changed)
         XCTAssertEqual(duringSleep.rect, phone)
 
-        // Shrinking takes 4 samples
-        let smaller = VideoCropRect(x: 760, y: 0, width: 400, height: 1080, frameWidth: width, frameHeight: height)
-        XCTAssertEqual(stabilizer.update(candidate: smaller, frameWidth: width, frameHeight: height).rect, phone)
-        XCTAssertEqual(stabilizer.update(candidate: smaller, frameWidth: width, frameHeight: height).rect, phone)
-        XCTAssertEqual(stabilizer.update(candidate: smaller, frameWidth: width, frameHeight: height).rect, phone)
-        let shrunk = stabilizer.update(candidate: smaller, frameWidth: width, frameHeight: height)
-        XCTAssertTrue(shrunk.changed)
-        XCTAssertEqual(shrunk.rect, smaller)
+        // Darker UI frame appearing narrower MUST NEVER shrink the crop inward.
+        let darkerNarrower = VideoCropRect(x: 760, y: 40, width: 400, height: 900, frameWidth: width, frameHeight: height)
+        for _ in 0..<8 {
+            let step = stabilizer.update(candidate: darkerNarrower, frameWidth: width, frameHeight: height)
+            XCTAssertFalse(step.changed)
+            XCTAssertEqual(step.rect, phone)
+        }
 
-        // Expanding takes 2 samples
-        XCTAssertFalse(stabilizer.update(candidate: phone, frameWidth: width, frameHeight: height).changed)
-        let expanded = stabilizer.update(candidate: phone, frameWidth: width, frameHeight: height)
+        // Content revealed closer to the outer edges expands immediately!
+        let wider = VideoCropRect(x: 500, y: 0, width: 920, height: 1080, frameWidth: width, frameHeight: height)
+        let expanded = stabilizer.update(candidate: wider, frameWidth: width, frameHeight: height)
         XCTAssertTrue(expanded.changed)
-        XCTAssertEqual(expanded.rect, phone)
+        XCTAssertEqual(expanded.rect, wider)
+
+        // Switching to a new stream resolution resets the lock cleanly.
+        let nextRes = VideoCropRect(x: 160, y: 0, width: 960, height: 720, frameWidth: 1280, frameHeight: 720)
+        let resChange = stabilizer.update(candidate: nextRes, frameWidth: 1280, frameHeight: 720)
+        XCTAssertTrue(resChange.changed)
+        XCTAssertEqual(resChange.rect, nextRes)
     }
 
     func testAbsoluteCoordinatesMapCroppedViewportToFullGuestFrame() {

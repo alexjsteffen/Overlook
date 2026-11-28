@@ -58,6 +58,7 @@ int ol_native_get_auto_crop(OLNative *native);
 void ol_native_crop_rect(OLNative *native, int *x, int *y, int *width, int *height, int *frame_width, int *frame_height);
 void ol_native_reset_crop(OLNative *native);
 void ol_native_inject_frame(OLNative *native, const uint8_t *bgra, int width, int height, int stride);
+int ol_native_render_cropped_preview(OLNative *native, int out_w, int out_h, uint8_t *out_bgra);
 void ol_native_focus(OLNative *native, int focused);
 void ol_native_cursor(OLNative *native, const char *name);
 void ol_native_test(OLNative *native, int h264);

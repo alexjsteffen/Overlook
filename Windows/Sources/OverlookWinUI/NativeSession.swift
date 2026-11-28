@@ -204,6 +204,14 @@ final class NativeSession {
             ol_native_inject_frame(engine, ptr.baseAddress, Int32(width), Int32(height), Int32(stride))
         }
     }
+    func renderCroppedPreview(width: Int, height: Int) -> [UInt8]? {
+        guard !stopped, let engine, width > 0, height > 0 else { return nil }
+        var out = [UInt8](repeating: 0, count: width * height * 4)
+        let ok = out.withUnsafeMutableBufferPointer { buf in
+            ol_native_render_cropped_preview(engine, Int32(width), Int32(height), buf.baseAddress)
+        }
+        return ok == 1 ? out : nil
+    }
     func stop() {
         guard !stopped else { return }
         stopped = true
