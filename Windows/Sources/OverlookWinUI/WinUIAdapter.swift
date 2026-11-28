@@ -890,7 +890,7 @@ func ad_present(_ d: UnsafeMutableRawPointer?, _ parent: UnsafeMutableRawPointer
 
 func ad_about(_ parent: UnsafeMutableRawPointer?, _ version: String?) {
     _ = parent
-    let ver = version ?? "1.0.2"
+    let ver = version ?? "1.1.0"
     let text = "Overlook for Windows v\(ver)\n\nNative Windows Fluent Win32 & GStreamer WebRTC Remote Console for PiKVM, GL.iNet Comet / GLKVM, and NanoKVM Cube devices.\n\nAuthor: Ross Cawston / Overlook Contributors\nLicense: GPL-3.0"
     ol_win_gui_show_dialog("About Overlook", text)
 }

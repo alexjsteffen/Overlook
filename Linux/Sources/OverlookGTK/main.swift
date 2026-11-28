@@ -54,6 +54,16 @@ final class Desktop {
     var screenshotButton: UnsafeMutableRawPointer!
     var recordButton: UnsafeMutableRawPointer!
     var ocrButton: UnsafeMutableRawPointer!
+    var cropButton: UnsafeMutableRawPointer!
+    var miniButton: UnsafeMutableRawPointer!
+    var miniBar: UnsafeMutableRawPointer!
+    var miniTitleLabel: UnsafeMutableRawPointer!
+    var miniCropButton: UnsafeMutableRawPointer!
+    var miniMaxButton: UnsafeMutableRawPointer!
+    var miniExitButton: UnsafeMutableRawPointer!
+    var isMiniMode = false
+    var preMiniSize: (width: Int32, height: Int32) = (1280, 800)
+    var preMiniSidebar = true
     var infoButton: UnsafeMutableRawPointer!
     var settingsButton: UnsafeMutableRawPointer!
     var address: UnsafeMutableRawPointer!
@@ -86,6 +96,7 @@ final class Desktop {
 
     static let accelerators: [(String, String)] = [
         ("app.new-connection", "<Control>n"), ("win.reload", "<Control>r"), ("win.fullscreen", "F11"),
+        ("win.toggle-crop", "<Control><Shift>c"), ("win.toggle-mini", "<Control><Shift>m"),
         ("win.disconnect", "<Control>w"), ("win.connection-info", "<Control>i"), ("win.connection-log", "<Control>l"),
         ("win.settings", "<Control>comma"), ("win.screenshot", "<Control><Shift>s"), ("win.record", "<Control><Shift>r"),
         ("win.paste-remote", "<Control><Shift>v"), ("app.quit", "<Control>q")
@@ -137,9 +148,12 @@ final class Desktop {
             do { try certificates.forgetAll(); toast("Trusted certificates forgotten.") }
             catch { toast("Could not forget certificates: \(error.localizedDescription)") }
         }
-        action(app, "about") { [unowned self] in ad_about(window, "0.3 Preview") }
+        action(app, "about") { [unowned self] in ad_about(window, "0.4 Preview") }
         action(app, "quit") { [unowned self] in ad_close(window) }
         action(window, "reload") { [unowned self] in reload() }
+        action(window, "toggle-crop") { [unowned self] in toggleAutoCrop() }
+        action(window, "toggle-mini") { [unowned self] in toggleMiniMode() }
+        action(window, "toggle-maximize") { [unowned self] in toggleMaximizeWindow() }
         action(window, "fit-window") { [unowned self] in fitWindowToGuest() }
         action(window, "fullscreen") { [unowned self] in toggleFullscreen() }
         action(window, "connection-info") { [unowned self] in
@@ -178,7 +192,7 @@ final class Desktop {
         setAccelerators(true)
         on(window, "notify::fullscreened") { (_: UnsafeMutableRawPointer?) in
             let full = ad_is_fullscreen(self.window) != 0
-            ad_toolbar_reveal(self.contentView, full ? 0 : 1)
+            ad_toolbar_reveal(self.contentView, (full || self.isMiniMode) ? 0 : 1)
             if full {
                 ad_split_show(self.split, 0)
                 self.toast("Fullscreen — press Ctrl+Alt+F (or F11) to exit.")
@@ -222,6 +236,18 @@ final class Desktop {
         ocrButton = ad_icon_button("edit-find-symbolic", "Extract Text with OCR")!
         ad_action_name(ocrButton, "win.ocr")
         ad_header_end(header, ocrButton)
+        miniButton = ad_icon_button("view-restore-symbolic", "Mini Mode (Ctrl+Shift+M)")!
+        ad_action_name(miniButton, "win.toggle-mini")
+        ad_header_end(header, miniButton)
+        cropButton = ad_toggle_button("zoom-fit-best-symbolic", "Crop Black Bars (Ctrl+Shift+C)")!
+        ad_toggle_set(cropButton, preferences.autoCropBlackBars ? 1 : 0)
+        on(cropButton, "toggled") { [unowned self] in
+            let active = ad_toggle_get(cropButton) != 0
+            if active != preferences.autoCropBlackBars {
+                toggleAutoCrop()
+            }
+        }
+        ad_header_end(header, cropButton)
         recordButton = ad_icon_button("media-record-symbolic", "Start Recording (Ctrl+Shift+R)")!
         ad_action_name(recordButton, "win.record")
         ad_header_end(header, recordButton)
@@ -234,7 +260,40 @@ final class Desktop {
         ad_stack_add(stack, connectPage(), "connect")
         session = ol_box(1, 0)
         ol_expand(session, 1, 1)
-        let overlay = ad_overlay(session)!
+
+        let miniInner = ol_box(0, 4)!
+        ol_margin(miniInner, 4)
+        miniTitleLabel = ad_label("Overlook", "caption")!
+        ol_expand(miniTitleLabel, 1, 0)
+        ad_align(miniTitleLabel, alignFill, alignCenter)
+        ol_append(miniInner, miniTitleLabel)
+        miniCropButton = ad_toggle_button("zoom-fit-best-symbolic", "Crop Black Bars (Ctrl+Shift+C)")!
+        ad_css(miniCropButton, "flat")
+        ad_toggle_set(miniCropButton, preferences.autoCropBlackBars ? 1 : 0)
+        on(miniCropButton, "toggled") { [unowned self] in
+            let active = ad_toggle_get(miniCropButton) != 0
+            if active != preferences.autoCropBlackBars {
+                toggleAutoCrop()
+            }
+        }
+        ol_append(miniInner, miniCropButton)
+        miniMaxButton = ad_icon_button("window-maximize-symbolic", "Maximize / Restore")!
+        ad_css(miniMaxButton, "flat")
+        ad_action_name(miniMaxButton, "win.toggle-maximize")
+        ol_append(miniInner, miniMaxButton)
+        miniExitButton = ad_icon_button("view-fullscreen-symbolic", "Exit Mini Mode (Ctrl+Shift+M)")!
+        ad_css(miniExitButton, "flat")
+        ad_action_name(miniExitButton, "win.toggle-mini")
+        ol_append(miniInner, miniExitButton)
+        miniBar = ol_window_handle(miniInner)!
+        ol_visible(miniBar, 0)
+
+        let sessionContainer = ol_box(1, 0)!
+        ol_expand(sessionContainer, 1, 1)
+        ol_append(sessionContainer, miniBar)
+        ol_append(sessionContainer, session)
+
+        let overlay = ad_overlay(sessionContainer)!
         spinner = ad_spinner()
         ad_overlay_add(overlay, spinner)
         recordingBadge = ad_label("", "osd")!
@@ -277,6 +336,8 @@ final class Desktop {
         ad_menu_item(session, "Connection _Log…", "win.connection-log")
         ad_menu_item(session, "_Settings…", "win.settings")
         ad_menu_item(session, "_Reload", "win.reload")
+        ad_menu_item(session, "Crop _Black Bars", "win.toggle-crop")
+        ad_menu_item(session, "_Mini Mode", "win.toggle-mini")
         ad_menu_item(session, "Fit _Window to Video", "win.fit-window")
         ad_menu_item(session, "_Fullscreen (Ctrl+Alt+F)", "win.fullscreen")
         ad_menu_item(session, "Log _Out and Disconnect", "win.logout-disconnect")
@@ -390,6 +451,8 @@ final class Desktop {
         ol_visible(screenshotButton, isNative ? 1 : 0)
         ol_visible(recordButton, (isNative || isRecording) ? 1 : 0)
         ol_visible(ocrButton, isNative ? 1 : 0)
+        ol_visible(cropButton, isNative ? 1 : 0)
+        ol_visible(miniButton, isNative ? 1 : 0)
         for name in [
             "capture", "release-keys", "paste-remote",
             "send-ctrl-alt-delete", "send-ctrl-alt-backspace", "send-ctrl-shift-esc",
@@ -398,7 +461,7 @@ final class Desktop {
         ] {
             ad_action_enabled(actions[name], input ? 1 : 0)
         }
-        for name in ["screenshot", "streamer-snapshot", "ocr", "fit-window", "logout-disconnect"] {
+        for name in ["screenshot", "streamer-snapshot", "ocr", "toggle-crop", "toggle-mini", "fit-window", "logout-disconnect"] {
             ad_action_enabled(actions[name], isNative ? 1 : 0)
         }
         ad_action_enabled(actions["record"], (isNative || isRecording) ? 1 : 0)
@@ -408,6 +471,7 @@ final class Desktop {
     }
 
     func showConnect() {
+        if isMiniMode { setMiniMode(false) }
         ad_stack_show(stack, "connect")
         ad_spin(spinner, 0)
         ad_set_title(title, "Overlook", "")
@@ -477,12 +541,19 @@ final class Desktop {
         session.relativeSensitivity = preferences.relativeSensitivity
         session.mediaAddressesPreference = preferences.mediaAddresses
         session.wakeDisplayOnConnect = preferences.wakeDisplayOnConnect
+        session.autoCropEnabled = preferences.autoCropBlackBars
         native = session
+        ol_text(miniTitleLabel, host)
         session.onStatus = { [unowned self] in show($0) }
         session.onNotice = { [unowned self] in toast($0) }
         session.onFailure = { [unowned self] message in
             if nativeSmoke || captureSmoke { print(message); ol_quit(app); return }
             fail(message)
+        }
+        session.onCropChanged = { [unowned self] in
+            if isMiniMode && ad_is_maximized(window) == 0 {
+                resizeWindowForMiniMode()
+            }
         }
         session.onFrame = { [unowned self] in
             ad_spin(spinner, 0)
@@ -871,13 +942,100 @@ final class Desktop {
 
     func fitWindowToGuest() {
         guard let session = native,
-              let w = session.telemetry.videoWidth,
-              let h = session.telemetry.videoHeight,
-              w > 0, h > 0 else {
+              let size = session.effectiveVideoSize else {
             toast("Wait for video stream before fitting window.")
             return
         }
-        ol_size(window, Int32(min(1920, max(640, w))), Int32(min(1080, max(480, h + 48))))
+        let isCropped = session.activeCropRect?.isCropped == true || isMiniMode
+        let minW = isCropped ? 200 : 640
+        let minH = isCropped ? 220 : 480
+        ol_size(window, Int32(min(1920, max(minW, size.width))), Int32(min(1080, max(minH, size.height + 48))))
+    }
+
+    func toggleAutoCrop() {
+        preferences.autoCropBlackBars.toggle()
+        savePreferences()
+        let enabled = preferences.autoCropBlackBars
+        ad_toggle_set(cropButton, enabled ? 1 : 0)
+        ad_toggle_set(miniCropButton, enabled ? 1 : 0)
+        native?.autoCropEnabled = enabled
+        if isMiniMode && ad_is_maximized(window) == 0 {
+            resizeWindowForMiniMode()
+        }
+        toast(enabled ? "Auto-crop black bars enabled." : "Auto-crop black bars disabled.")
+    }
+
+    func toggleMiniMode() {
+        if !isMiniMode {
+            guard mode == .native, native != nil else {
+                toast("Connect to a device before entering Mini Mode.")
+                return
+            }
+            setMiniMode(true)
+        } else {
+            setMiniMode(false)
+        }
+    }
+
+    func setMiniMode(_ enabled: Bool) {
+        guard enabled != isMiniMode else { return }
+        if enabled {
+            if ad_is_fullscreen(window) != 0 {
+                toggleFullscreen()
+            }
+            var curW: Int32 = 0, curH: Int32 = 0
+            ol_window_size(window, &curW, &curH)
+            if curW > 0 && curH > 0 {
+                preMiniSize = (curW, curH)
+            }
+            preMiniSidebar = ad_split_is_shown(split) != 0
+            isMiniMode = true
+            ad_split_show(split, 0)
+            ad_toolbar_reveal(contentView, 0)
+            ol_visible(miniBar, 1)
+            ad_min_size(window, 200, 220)
+            if ad_is_maximized(window) != 0 {
+                ol_maximize(window, 0)
+            }
+            resizeWindowForMiniMode()
+        } else {
+            isMiniMode = false
+            ol_visible(miniBar, 0)
+            ad_toolbar_reveal(contentView, 1)
+            ad_min_size(window, 360, 400)
+            if preMiniSidebar {
+                ad_split_show(split, 1)
+            }
+            if ad_is_maximized(window) != 0 {
+                ol_maximize(window, 0)
+            }
+            ol_size(window, max(360, preMiniSize.width), max(400, preMiniSize.height))
+        }
+        updateMaximizeButtonUI()
+    }
+
+    func toggleMaximizeWindow() {
+        let maxed = ad_is_maximized(window) != 0
+        ol_maximize(window, maxed ? 0 : 1)
+        updateMaximizeButtonUI(maximized: !maxed)
+    }
+
+    func updateMaximizeButtonUI(maximized: Bool? = nil) {
+        let isMax = maximized ?? (ad_is_maximized(window) != 0)
+        ad_button_icon(miniMaxButton, isMax ? "view-restore-symbolic" : "window-maximize-symbolic")
+        ad_tooltip(miniMaxButton, isMax ? "Restore Window" : "Maximize Window")
+    }
+
+    func resizeWindowForMiniMode() {
+        let eff = native?.effectiveVideoSize
+        let size = MiniWindowSizing.targetSize(
+            contentWidth: eff?.width ?? 600,
+            contentHeight: eff?.height ?? 450,
+            chromeHeight: 40,
+            minWidth: 200,
+            minHeight: 220
+        )
+        ol_size(window, Int32(size.width), Int32(size.height))
     }
 
     // MARK: Screenshot & VAAPI Recording

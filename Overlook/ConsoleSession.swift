@@ -33,6 +33,14 @@ final class ConsoleSession: ObservableObject {
     /// in it. The window's view state once, kept here now so that starting the OCR snippet can
     /// end it, as the two must not be on together.
     @Published var isOCRModeEnabled = false
+    /// Whether this console window is currently in compact Mini Mode.
+    @Published var isMiniMode = false
+
+    private static let autoCropPreferenceKey = "OverlookAutoCropBlackBars"
+    private var preMiniWindowFrame: NSRect?
+    private var preMiniToolbarVisible = true
+    private var preMiniMinSize: NSSize?
+    private var defaults: UserDefaults?
 
     /// Asks this session's window to open the OCR results sheet with a text: the copied-text
     /// notice's Show text.
@@ -88,12 +96,14 @@ final class ConsoleSession: ObservableObject {
         ocrManager: OCRManager? = nil
     ) {
         // Made here rather than as the default argument, which is evaluated outside the main actor.
+        self.defaults = defaults
         self.link = link ?? LiveSessionLink()
         self.catalog = catalog
         let log = SessionLog(destination: connectionLog ?? .shared)
         self.log = log
         let connection = SessionConnection(catalog: catalog, log: log)
         let webRTCManager = WebRTCManager(audioPreferences: audioPreferences, log: log)
+        webRTCManager.isAutoCropEnabled = defaults.bool(forKey: Self.autoCropPreferenceKey)
         self.connection = connection
         self.webRTCManager = webRTCManager
         inputManager = InputManager(
@@ -177,6 +187,110 @@ final class ConsoleSession: ObservableObject {
             .filter { $0 }
             .sink { [weak snippet] _ in snippet?.cancel() }
             .store(in: &cancellables)
+        webRTCManager.$activeVideoCrop
+            .dropFirst()
+            .sink { [weak self] _ in
+                guard let self, self.isMiniMode, self.window?.isZoomed != true else { return }
+                self.resizeWindowForMiniMode(animate: false)
+            }
+            .store(in: &cancellables)
+    }
+
+    func toggleAutoCrop() {
+        let next = !webRTCManager.isAutoCropEnabled
+        webRTCManager.isAutoCropEnabled = next
+        defaults?.set(next, forKey: Self.autoCropPreferenceKey)
+        if isMiniMode, window?.isZoomed != true {
+            resizeWindowForMiniMode(animate: true)
+        }
+    }
+
+    func toggleMiniMode() {
+        if isMiniMode {
+            exitMiniMode()
+        } else {
+            enterMiniMode()
+        }
+    }
+
+    func enterMiniMode() {
+        guard !isMiniMode, connection.connectedDevice != nil else { return }
+        if window?.styleMask.contains(.fullScreen) == true {
+            window?.toggleFullScreen(nil)
+            return
+        }
+        panels.close()
+        isOCRModeEnabled = false
+        captureManager.cancelRegionSelection()
+        ocrSnippet.cancel()
+        if let window {
+            preMiniWindowFrame = window.frame
+            preMiniToolbarVisible = window.toolbar?.isVisible ?? true
+            preMiniMinSize = window.minSize
+            window.toolbar?.isVisible = false
+            window.titleVisibility = .hidden
+            window.titlebarAppearsTransparent = true
+            window.styleMask.insert(.fullSizeContentView)
+            window.isMovableByWindowBackground = true
+            if #available(macOS 11.0, *) {
+                window.titlebarSeparatorStyle = .none
+            }
+            window.minSize = NSSize(width: 200, height: 220)
+        }
+        isMiniMode = true
+        resizeWindowForMiniMode(animate: true)
+    }
+
+    func exitMiniMode() {
+        guard isMiniMode else { return }
+        isMiniMode = false
+        guard let window else { return }
+        window.titlebarAppearsTransparent = false
+        window.styleMask.remove(.fullSizeContentView)
+        window.titleVisibility = .visible
+        window.toolbar?.isVisible = preMiniToolbarVisible
+        window.isMovableByWindowBackground = false
+        if #available(macOS 11.0, *) {
+            window.titlebarSeparatorStyle = .automatic
+        }
+        window.minSize = preMiniMinSize ?? NSSize(width: 480, height: 360)
+        if let saved = preMiniWindowFrame {
+            window.setFrame(saved, display: true, animate: true)
+        }
+    }
+
+    func toggleMaximizeWindow() {
+        window?.zoom(nil)
+    }
+
+    func resizeWindowForMiniMode(animate: Bool = true) {
+        guard let window else { return }
+        let chromeH: CGFloat = 32
+        let size = webRTCManager.effectiveVideoSize ?? CGSize(width: 600, height: 450)
+        let aspect = max(0.1, size.width / max(1, size.height))
+        let targetVideoW: CGFloat
+        let targetVideoH: CGFloat
+        if size.height > size.width {
+            targetVideoH = 540
+            targetVideoW = (targetVideoH * aspect).rounded()
+        } else {
+            targetVideoW = 480
+            targetVideoH = (targetVideoW / aspect).rounded()
+        }
+        var w = max(200, min(560, targetVideoW))
+        var h = max(220, min(680, targetVideoH + chromeH))
+        if let visible = (window.screen ?? NSScreen.main)?.visibleFrame {
+            w = min(w, visible.width)
+            h = min(h, visible.height)
+        }
+        var frame = window.frame
+        frame.origin.y += frame.size.height - h
+        frame.size = NSSize(width: w, height: h)
+        if let visible = (window.screen ?? NSScreen.main)?.visibleFrame {
+            if frame.maxX > visible.maxX { frame.origin.x = max(visible.minX, visible.maxX - w) }
+            if frame.minY < visible.minY { frame.origin.y = visible.minY }
+        }
+        window.setFrame(frame, display: true, animate: animate)
     }
 
     /// Runs one of the app's own shortcuts on this session: from its keyboard capture, or from
@@ -392,6 +506,9 @@ final class ConsoleSession: ObservableObject {
     /// The operator's disconnect, from the window or the menu bar: hang up the stream, tell the
     /// device the console has gone, forget the device, and release whatever is still held on it.
     func disconnect() {
+        if isMiniMode {
+            exitMiniMode()
+        }
         logOperatorDisconnect()
         link.hangUp(self)
         connection.disconnectFromDevice()

@@ -142,10 +142,13 @@ final class Desktop {
             do { try certificates.forgetAll(); toast("Trusted certificates forgotten.") }
             catch { toast("Could not forget certificates: \(error.localizedDescription)") }
         }
-        action(app, "about") { [unowned self] in ad_about(window, "1.0.2") }
+        action(app, "about") { [unowned self] in ad_about(window, "1.1.0") }
         action(app, "quit") { [unowned self] in ad_close(window) }
         action(window, "reload") { [unowned self] in reload() }
         action(window, "toggle-sidebar") { [unowned self] in toggleSidebar() }
+        action(window, "toggle-crop") { [unowned self] in toggleAutoCrop() }
+        action(window, "toggle-mini") { [unowned self] in toggleMiniMode() }
+        action(window, "toggle-maximize") { [unowned self] in toggleMaximizeWindow() }
         action(window, "fit-window") { [unowned self] in fitWindowToGuest() }
         action(window, "fullscreen") { [unowned self] in toggleFullscreen() }
         action(window, "connection-info") { [unowned self] in
@@ -479,12 +482,19 @@ final class Desktop {
         session.relativeSensitivity = preferences.relativeSensitivity
         session.mediaAddressesPreference = preferences.mediaAddresses
         session.wakeDisplayOnConnect = preferences.wakeDisplayOnConnect
+        session.autoCropEnabled = preferences.autoCropBlackBars
+        ol_win_gui_set_auto_crop(preferences.autoCropBlackBars ? 1 : 0)
         native = session
         session.onStatus = { [unowned self] in show($0) }
         session.onNotice = { [unowned self] in toast($0) }
         session.onFailure = { [unowned self] message in
             if nativeSmoke || captureSmoke { print(message); ol_quit(app); return }
             fail(message)
+        }
+        session.onCropChanged = { [unowned self] in
+            if ol_win_gui_is_mini_mode() != 0 && ol_win_gui_is_maximized() == 0 {
+                resizeWindowForMiniMode()
+            }
         }
         session.onFrame = { [unowned self] in
             ad_spin(spinner, 0)
@@ -885,13 +895,56 @@ final class Desktop {
 
     func fitWindowToGuest() {
         guard let session = native,
-              let w = session.telemetry.videoWidth,
-              let h = session.telemetry.videoHeight,
-              w > 0, h > 0 else {
+              let size = session.effectiveVideoSize else {
             toast("Wait for video stream before fitting window.")
             return
         }
-        ol_size(window, Int32(min(1920, max(640, w))), Int32(min(1080, max(480, h + 48))))
+        let isCropped = session.activeCropRect?.isCropped == true || ol_win_gui_is_mini_mode() != 0
+        let minW = isCropped ? 216 : 640
+        let minH = isCropped ? 220 : 480
+        ol_size(window, Int32(min(1920, max(minW, size.width))), Int32(min(1080, max(minH, size.height + 74))))
+    }
+
+    func toggleAutoCrop() {
+        preferences.autoCropBlackBars.toggle()
+        savePreferences()
+        let enabled = preferences.autoCropBlackBars
+        ol_win_gui_set_auto_crop(enabled ? 1 : 0)
+        native?.autoCropEnabled = enabled
+        if ol_win_gui_is_mini_mode() != 0 && ol_win_gui_is_maximized() == 0 {
+            resizeWindowForMiniMode()
+        }
+        toast(enabled ? "Auto-crop black bars enabled." : "Auto-crop black bars disabled.")
+    }
+
+    func toggleMiniMode() {
+        let entering = ol_win_gui_is_mini_mode() == 0
+        if entering {
+            guard mode == .native, native != nil else {
+                toast("Connect to a device before entering Mini Mode.")
+                return
+            }
+            ol_win_gui_set_mini_mode(1)
+            resizeWindowForMiniMode()
+        } else {
+            ol_win_gui_set_mini_mode(0)
+        }
+    }
+
+    func toggleMaximizeWindow() {
+        ol_win_gui_toggle_maximize()
+    }
+
+    func resizeWindowForMiniMode() {
+        let eff = native?.effectiveVideoSize
+        let size = MiniWindowSizing.targetSize(
+            contentWidth: eff?.width ?? 600,
+            contentHeight: eff?.height ?? 450,
+            chromeHeight: 74,
+            minWidth: 216,
+            minHeight: 220
+        )
+        ol_size(window, Int32(size.width), Int32(size.height))
     }
 
     // MARK: Screenshot & VAAPI Recording
@@ -1157,6 +1210,7 @@ final class Desktop {
 
 if CommandLine.arguments.contains("--certificate-response-smoke-test") ||
    CommandLine.arguments.contains("--sidebar-smoke-test") ||
+   CommandLine.arguments.contains("--mini-crop-smoke-test") ||
    CommandLine.arguments.contains("--gl-webrtc-offer-smoke-test") ||
    CommandLine.arguments.contains("--smoke-test") ||
    CommandLine.arguments.contains("--native-smoke-test") ||
@@ -1171,10 +1225,13 @@ if CommandLine.arguments.contains("--certificate-response-smoke-test") {
 } else if CommandLine.arguments.contains("--sidebar-smoke-test") {
     do { try runSidebarSmokeTest(); exit(0) }
     catch { print("Sidebar smoke test failed: \(error)"); exit(1) }
+} else if CommandLine.arguments.contains("--mini-crop-smoke-test") {
+    do { try runMiniCropSmokeTest(); exit(0) }
+    catch { print("Mini & crop smoke test failed: \(error)"); exit(1) }
 } else if CommandLine.arguments.contains("--gl-webrtc-offer-smoke-test") {
     exit(Desktop().runGLWebRTCOfferSmokeTest())
 } else if CommandLine.arguments.contains("--help") {
-    print("Overlook for Windows\nUsage: Overlook.exe [--smoke-test | --native-smoke-test | --capture-smoke-test | --certificate-response-smoke-test | --sidebar-smoke-test | --gl-webrtc-offer-smoke-test]\nConnect to a PiKVM, GL.iNet Comet / GLKVM, or NanoKVM Cube device. --smoke-test checks the web console path; --native-smoke-test runs local GStreamer WebRTC VP8 and H.264 decode loopback; --capture-smoke-test verifies PNG screenshots and GStreamer Media Foundation / OpenH264 MP4 recording; --sidebar-smoke-test checks collapsible sidebar state, persistence, and fullscreen restoration; --gl-webrtc-offer-smoke-test verifies GStreamer client-offerer H.264 SDP and GL.iNet WebRTC signaling.")
+    print("Overlook for Windows\nUsage: Overlook.exe [--smoke-test | --native-smoke-test | --capture-smoke-test | --certificate-response-smoke-test | --sidebar-smoke-test | --mini-crop-smoke-test | --gl-webrtc-offer-smoke-test]\nConnect to a PiKVM, GL.iNet Comet / GLKVM, or NanoKVM Cube device. --smoke-test checks the web console path; --native-smoke-test runs local GStreamer WebRTC VP8 and H.264 decode loopback; --capture-smoke-test verifies PNG screenshots and GStreamer Media Foundation / OpenH264 MP4 recording; --sidebar-smoke-test checks collapsible sidebar state, persistence, and fullscreen restoration; --mini-crop-smoke-test checks black-bar auto-cropping and Mini Mode resize/maximize behavior; --gl-webrtc-offer-smoke-test verifies GStreamer client-offerer H.264 SDP and GL.iNet WebRTC signaling.")
 } else {
     exit(Desktop().start())
 }

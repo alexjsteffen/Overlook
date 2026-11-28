@@ -70,6 +70,29 @@ final class NativeSession {
     var onInputChanged: () -> Void = {}
     var onToggleFullscreen: () -> Void = {}
     var onTelemetryChanged: () -> Void = {}
+    var onCropChanged: () -> Void = {}
+    var autoCropEnabled: Bool = false {
+        didSet {
+            guard !stopped, let engine else { return }
+            ol_native_set_auto_crop(engine, autoCropEnabled ? 1 : 0)
+        }
+    }
+    var activeCropRect: VideoCropRect? {
+        guard !stopped, let engine else { return nil }
+        var x: Int32 = 0, y: Int32 = 0, w: Int32 = 0, h: Int32 = 0, fw: Int32 = 0, fh: Int32 = 0
+        ol_native_crop_rect(engine, &x, &y, &w, &h, &fw, &fh)
+        guard fw > 0, fh > 0, w > 0, h > 0 else { return nil }
+        return VideoCropRect(x: Int(x), y: Int(y), width: Int(w), height: Int(h), frameWidth: Int(fw), frameHeight: Int(fh)).clamped()
+    }
+    var effectiveVideoSize: (width: Int, height: Int)? {
+        if let crop = activeCropRect, crop.isValid {
+            return (crop.width, crop.height)
+        }
+        if let w = telemetry.videoWidth, let h = telemetry.videoHeight, w > 0, h > 0 {
+            return (w, h)
+        }
+        return nil
+    }
     var picture: UnsafeMutableRawPointer { ol_native_picture_widget(engine) }
     var inputAvailable: Bool { hidReady }
     var isRecording: Bool { engine != nil && ol_native_is_recording(engine) != 0 }
@@ -175,6 +198,12 @@ final class NativeSession {
     func rejectCertificate() { fail("The device certificate was not trusted.") }
 
     func test(h264: Bool = false) { onStatus("Testing \(h264 ? "H.264" : "VP8") locally…"); ol_native_test(engine, h264 ? 1 : 0) }
+    func injectTestFrame(bgra: [UInt8], width: Int, height: Int, stride: Int) {
+        guard !stopped, let engine else { return }
+        bgra.withUnsafeBufferPointer { ptr in
+            ol_native_inject_frame(engine, ptr.baseAddress, Int32(width), Int32(height), Int32(stride))
+        }
+    }
     func stop() {
         guard !stopped else { return }
         stopped = true
@@ -495,6 +524,8 @@ final class NativeSession {
         case "stats":
             telemetry.applyNativeStatsJSON(Data(text.utf8))
             onTelemetryChanged()
+        case "crop":
+            onCropChanged()
         default: break
         }
     }
@@ -659,7 +690,8 @@ final class NativeSession {
             var width = 0.0, height = 0.0, videoWidth = 0.0, videoHeight = 0.0
             ol_native_geometry(engine, &width, &height, &videoWidth, &videoHeight)
             guard let point = VideoGeometry.absolute(x: x, y: y, widgetWidth: width, widgetHeight: height,
-                                                     videoWidth: videoWidth, videoHeight: videoHeight) else { return }
+                                                     videoWidth: videoWidth, videoHeight: videoHeight,
+                                                     crop: activeCropRect) else { return }
             if !force, let last = lastAbsolute, last == point { return }
             lastAbsolute = point
             if isNanoKVM {

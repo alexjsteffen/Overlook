@@ -8,13 +8,13 @@
 .PARAMETER Configuration
     Build configuration: 'debug' or 'release' (default: 'release').
 .PARAMETER Version
-    Three- or four-part numeric version embedded into Overlook.exe version info (default: '1.0.2').
+    Three- or four-part numeric version embedded into Overlook.exe version info (default: '1.1.0').
 .PARAMETER GStreamerRoot
     Optional path to the GStreamer 1.0 MSVC x86_64 installation root.
 .PARAMETER Test
     Run OverlookCoreTests unit tests after building.
 .PARAMETER SmokeTest
-    Run Overlook.exe smoke tests (--certificate-response-smoke-test, --sidebar-smoke-test, --native-smoke-test, --smoke-test, --capture-smoke-test).
+    Run Overlook.exe smoke tests (--certificate-response-smoke-test, --sidebar-smoke-test, --mini-crop-smoke-test, --gl-webrtc-offer-smoke-test, --native-smoke-test, --smoke-test, --capture-smoke-test).
 .PARAMETER Package
     Stage a self-contained portable distribution in dist\Overlook-Windows-x64 and zip it.
 #>
@@ -23,7 +23,7 @@ param(
     [ValidateSet("debug", "release")]
     [string]$Configuration = "release",
     [ValidatePattern('^\d+\.\d+\.\d+(\.\d+)?$')]
-    [string]$Version = "1.0.2",
+    [string]$Version = "1.1.0",
     [string]$GStreamerRoot = "",
     [switch]$Test,
     [switch]$SmokeTest,
@@ -361,6 +361,8 @@ try {
         Write-Host "==> Running Overlook smoke tests..." -ForegroundColor Cyan
         Invoke-OverlookSmokeTest -Executable $ExePath -Arguments @("--certificate-response-smoke-test")
         Invoke-OverlookSmokeTest -Executable $ExePath -Arguments @("--sidebar-smoke-test")
+        Invoke-OverlookSmokeTest -Executable $ExePath -Arguments @("--mini-crop-smoke-test")
+        Invoke-OverlookSmokeTest -Executable $ExePath -Arguments @("--gl-webrtc-offer-smoke-test")
         Invoke-OverlookSmokeTest -Executable $ExePath -Arguments @("--native-smoke-test")
         Invoke-OverlookSmokeTest -Executable $ExePath -Arguments @("--smoke-test")
         Invoke-OverlookSmokeTest -Executable $ExePath -Arguments @("--capture-smoke-test", "--non-interactive")

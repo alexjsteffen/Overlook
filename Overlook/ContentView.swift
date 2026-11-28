@@ -151,7 +151,12 @@ struct ContentView: View {
     }
     
     var body: some View {
-        ZStack(alignment: .trailing) {
+        VStack(spacing: 0) {
+            if session.isMiniMode && !isFullscreen {
+                miniModeControlBar
+            }
+
+            ZStack(alignment: .trailing) {
             if isFullscreen {
                 VideoSurfaceView(
                     isOCRModeEnabled: $session.isOCRModeEnabled,
@@ -410,8 +415,10 @@ struct ContentView: View {
                 // On the container, not the popover: the handle runs the full height of the
                 // strip rather than stopping where the Connections card ends.
                 .resizablePanel(availableWidth: availablePanelWidth)
-                .transition(.move(edge: .trailing))
+                    .transition(.move(edge: .trailing))
+                }
             }
+        }
         }
         // The slide-in/out is driven by these container animations plus each panel's transition,
         // which also covers call sites that flip the flags without `withAnimation`.
@@ -428,8 +435,8 @@ struct ContentView: View {
         .onPreferenceChange(PanelContainerWidthKey.self) { width in
             containerWidth = width
         }
-        .background(WindowAspectRatioSetter(videoSize: webRTCManager.videoSize))
-        .background(WindowTitleTelemetryHost(titlePrefix: windowTitlePrefix, titleSuffix: windowTitleSuffix, isConnected: isConnected))
+        .background(WindowAspectRatioSetter(videoSize: webRTCManager.effectiveVideoSize, isMiniMode: session.isMiniMode))
+        .background(WindowTitleTelemetryHost(titlePrefix: windowTitlePrefix, titleSuffix: windowTitleSuffix, isConnected: isConnected, isMiniMode: session.isMiniMode))
         .background(WindowReferenceSetter(window: $windowRef))
         .preferredColorScheme(preferredColorScheme)
         .onAppear {
@@ -646,7 +653,7 @@ struct ContentView: View {
         // records nothing, so it does not belong with capture, and it acts on the video rather
         // than the app, so it does not belong with tools.
         .toolbar {
-            if isFullscreen == false {
+            if isFullscreen == false && session.isMiniMode == false {
                 ToolbarItemGroup(placement: .automatic) {
                     Button(action: { togglePanel(.connections) }) {
                         Image(systemName: "personalhotspot")
@@ -658,6 +665,19 @@ struct ContentView: View {
                     }
                     .disabled(webRTCManager.videoSize == nil)
                     .help("Fit window to guest")
+
+                    Button(action: { session.toggleAutoCrop() }) {
+                        Image(systemName: "crop")
+                            .foregroundColor(webRTCManager.isAutoCropEnabled ? .accentColor : .primary)
+                    }
+                    .disabled(!isConnected)
+                    .help(webRTCManager.isAutoCropEnabled ? "Disable Black-Bar Auto-Crop" : "Crop Black Bars")
+
+                    Button(action: { session.toggleMiniMode() }) {
+                        Image(systemName: "pip")
+                    }
+                    .disabled(!isConnected)
+                    .help("Enter Mini Mode")
                 }
 
                 if #available(macOS 26.0, *) {
@@ -832,9 +852,52 @@ struct ContentView: View {
         }
     }
 
+    private var miniModeControlBar: some View {
+        HStack(spacing: 6) {
+            Text(connection.connectedDevice?.displayName ?? "Overlook")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Spacer(minLength: 4)
+
+            Button(action: { session.toggleAutoCrop() }) {
+                Image(systemName: "crop")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(webRTCManager.isAutoCropEnabled ? .accentColor : .primary)
+            }
+            .buttonStyle(.borderless)
+            .help(webRTCManager.isAutoCropEnabled ? "Disable Black-Bar Auto-Crop" : "Crop Black Bars")
+
+            Button(action: { session.toggleMaximizeWindow() }) {
+                Image(systemName: "plus.square")
+                    .font(.system(size: 12, weight: .medium))
+            }
+            .buttonStyle(.borderless)
+            .help("Maximize / Restore Window")
+
+            Button(action: { session.exitMiniMode() }) {
+                Image(systemName: "macwindow")
+                    .font(.system(size: 12, weight: .medium))
+            }
+            .buttonStyle(.borderless)
+            .help("Exit Mini Mode")
+        }
+        .padding(.leading, 72)
+        .padding(.trailing, 10)
+        .frame(height: 32)
+        .frame(maxWidth: .infinity)
+        .background(.bar)
+        .overlay(alignment: .bottom) {
+            Divider()
+        }
+        .ignoresSafeArea(.container, edges: .top)
+    }
+
     @MainActor
     private func fitWindowToGuest() {
-        guard let videoSize = webRTCManager.videoSize,
+        guard let videoSize = webRTCManager.effectiveVideoSize ?? webRTCManager.videoSize,
               videoSize.width > 0,
               videoSize.height > 0 else { return }
         guard let window = windowRef ?? NSApp.keyWindow else { return }
@@ -910,6 +973,7 @@ private struct WindowReferenceSetter: NSViewRepresentable {
 
 private struct WindowAspectRatioSetter: NSViewRepresentable {
     let videoSize: CGSize?
+    let isMiniMode: Bool
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -925,13 +989,17 @@ private struct WindowAspectRatioSetter: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSView, context: Context) {
         guard let window = nsView.window else { return }
+        context.coordinator.isMiniMode = isMiniMode
 
         if context.coordinator.didConfigureWindow == false {
             context.coordinator.didConfigureWindow = true
             let coordinator = context.coordinator
+            let mini = isMiniMode
             Task { @MainActor in
-                window.titlebarAppearsTransparent = false
-                window.styleMask.remove(.fullSizeContentView)
+                if !mini {
+                    window.titlebarAppearsTransparent = false
+                    window.styleMask.remove(.fullSizeContentView)
+                }
                 coordinator.attach(to: window)
             }
         }
@@ -957,7 +1025,7 @@ private struct WindowAspectRatioSetter: NSViewRepresentable {
         context.coordinator.lastAspect = aspect
         context.coordinator.videoAspect = Double(aspect.width / aspect.height)
 
-        if context.coordinator.didInitialResizeForAspect == false {
+        if context.coordinator.didInitialResizeForAspect == false && !isMiniMode {
             context.coordinator.didInitialResizeForAspect = true
 
             let currentFrame = window.frame
@@ -985,6 +1053,7 @@ private struct WindowAspectRatioSetter: NSViewRepresentable {
         var lastAspect: NSSize?
         var didInitialResizeForAspect: Bool = false
         var didConfigureWindow: Bool = false
+        var isMiniMode: Bool = false
 
         weak var window: NSWindow?
         var videoAspect: Double?
@@ -1027,6 +1096,7 @@ private struct WindowAspectRatioSetter: NSViewRepresentable {
         }
 
         private func restoreWindowedChrome(window: NSWindow) {
+            guard !isMiniMode else { return }
             if let stored = storedWindowedTitlebarAppearsTransparent {
                 window.titlebarAppearsTransparent = stored
             }
@@ -1053,8 +1123,8 @@ private struct WindowAspectRatioSetter: NSViewRepresentable {
 
             let currentFrame = window.frame
             let currentLayout = window.contentLayoutRect.size
-
-            let deltaH = currentFrame.size.height - currentLayout.height
+            let chromeH: CGFloat = isMiniMode ? 32 : 0
+            let deltaH = (currentFrame.size.height - currentLayout.height) + chromeH
 
             guard currentLayout.width > 0 else { return }
 
@@ -1075,9 +1145,10 @@ extension WindowAspectRatioSetter.Coordinator: WindowDelegateParticipant {
 
         let currentFrame = sender.frame.size
         let currentLayout = sender.contentLayoutRect.size
+        let chromeH: CGFloat = isMiniMode ? 32 : 0
 
         let deltaW = currentFrame.width - currentLayout.width
-        let deltaH = currentFrame.height - currentLayout.height
+        let deltaH = (currentFrame.height - currentLayout.height) + chromeH
 
         let proposedLayoutW = frameSize.width - deltaW
         let proposedLayoutH = frameSize.height - deltaH
@@ -1124,19 +1195,24 @@ private struct WindowTitleTelemetryHost: View {
     let titlePrefix: String
     let titleSuffix: String
     let isConnected: Bool
+    let isMiniMode: Bool
 
     var body: some View {
-        WindowTitleSetter(title: ContentView.windowTitle(
-            prefix: titlePrefix,
-            suffix: titleSuffix,
-            telemetry: telemetryModel.snapshot,
-            isConnected: isConnected
-        ))
+        WindowTitleSetter(
+            title: ContentView.windowTitle(
+                prefix: titlePrefix,
+                suffix: titleSuffix,
+                telemetry: telemetryModel.snapshot,
+                isConnected: isConnected
+            ),
+            isMiniMode: isMiniMode
+        )
     }
 }
 
 private struct WindowTitleSetter: NSViewRepresentable {
     let title: String
+    let isMiniMode: Bool
 
     func makeNSView(context: Context) -> NSView {
         NSView(frame: .zero)
@@ -1150,7 +1226,7 @@ private struct WindowTitleSetter: NSViewRepresentable {
             }
             // Compare before writing: an unconditional set here relaid out the titlebar on
             // every pass.
-            if window.styleMask.contains(.fullScreen) == false, window.titleVisibility != .visible {
+            if window.styleMask.contains(.fullScreen) == false && !isMiniMode, window.titleVisibility != .visible {
                 window.titleVisibility = .visible
             }
         }

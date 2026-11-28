@@ -72,6 +72,17 @@ struct OLNative {
     int last_frame_width;
     int last_frame_height;
     int last_frame_stride;
+    int auto_crop_enabled;
+    int crop_x;
+    int crop_y;
+    int crop_w;
+    int crop_h;
+    int pending_crop_x;
+    int pending_crop_y;
+    int pending_crop_w;
+    int pending_crop_h;
+    int pending_crop_count;
+    int crop_scan_counter;
     int got_frame;
     int focused;
     int inhibited;
@@ -80,6 +91,178 @@ struct OLNative {
     OLGstState *gst;
     OLRecorder *recorder;
 };
+
+static int detect_bgra_black_bars(const uint8_t *bgra, int w, int h, int stride,
+                                  int *ox, int *oy, int *ow, int *oh) {
+    if (!bgra || w < 64 || h < 64 || stride < w * 4) return 0;
+    const int threshold = 22;
+    const int min_samples = 2;
+    int y_step = h / 120;
+    if (y_step < 2) y_step = 2;
+    int x_step = w / 120;
+    if (x_step < 2) x_step = 2;
+
+    int left = -1;
+    for (int x = 0; x < w; x += 2) {
+        int count = 0;
+        for (int y = 0; y < h; y += y_step) {
+            const uint8_t *p = bgra + (size_t)y * (size_t)stride + (size_t)x * 4;
+            if (p[0] > threshold || p[1] > threshold || p[2] > threshold) {
+                if (++count >= min_samples) { left = x; break; }
+            }
+        }
+        if (left >= 0) break;
+    }
+    if (left < 0) return 0;
+
+    int right = -1;
+    for (int x = w - 1; x >= left; x -= 2) {
+        int count = 0;
+        for (int y = 0; y < h; y += y_step) {
+            const uint8_t *p = bgra + (size_t)y * (size_t)stride + (size_t)x * 4;
+            if (p[0] > threshold || p[1] > threshold || p[2] > threshold) {
+                if (++count >= min_samples) { right = x; break; }
+            }
+        }
+        if (right >= 0) break;
+    }
+    if (right <= left) return 0;
+
+    int top = -1;
+    for (int y = 0; y < h; y += 2) {
+        int count = 0;
+        const uint8_t *row = bgra + (size_t)y * (size_t)stride;
+        for (int x = left; x <= right; x += x_step) {
+            const uint8_t *p = row + (size_t)x * 4;
+            if (p[0] > threshold || p[1] > threshold || p[2] > threshold) {
+                if (++count >= min_samples) { top = y; break; }
+            }
+        }
+        if (top >= 0) break;
+    }
+    if (top < 0) return 0;
+
+    int bottom = -1;
+    for (int y = h - 1; y >= top; y -= 2) {
+        int count = 0;
+        const uint8_t *row = bgra + (size_t)y * (size_t)stride;
+        for (int x = left; x <= right; x += x_step) {
+            const uint8_t *p = row + (size_t)x * 4;
+            if (p[0] > threshold || p[1] > threshold || p[2] > threshold) {
+                if (++count >= min_samples) { bottom = y; break; }
+            }
+        }
+        if (bottom >= 0) break;
+    }
+    if (bottom <= top) return 0;
+
+    left = left > 2 ? left - 2 : 0;
+    top = top > 2 ? top - 2 : 0;
+    right = (right + 2 < w) ? right + 2 : (w - 1);
+    bottom = (bottom + 2 < h) ? bottom + 2 : (h - 1);
+
+    int min_bar_x = (w * 3) / 100; if (min_bar_x < 8) min_bar_x = 8;
+    int min_bar_y = (h * 3) / 100; if (min_bar_y < 8) min_bar_y = 8;
+    if (left < min_bar_x) left = 0;
+    if ((w - 1 - right) < min_bar_x) right = w - 1;
+    if (top < min_bar_y) top = 0;
+    if ((h - 1 - bottom) < min_bar_y) bottom = h - 1;
+
+    left &= ~1;
+    top &= ~1;
+    int right_ex = (right + 2) & ~1;
+    if (right_ex > w) right_ex = w;
+    int bottom_ex = (bottom + 2) & ~1;
+    if (bottom_ex > h) bottom_ex = h;
+    if (right_ex <= left) right_ex = w;
+    if (bottom_ex <= top) bottom_ex = h;
+
+    int cw = right_ex - left;
+    int ch = bottom_ex - top;
+    int min_w = w / 5; if (min_w < 64) min_w = 64;
+    int min_h = h / 5; if (min_h < 64) min_h = 64;
+    if (cw < min_w || ch < min_h) return 0;
+
+    *ox = left;
+    *oy = top;
+    *ow = cw;
+    *oh = ch;
+    return 1;
+}
+
+static int crop_within_tol(int x1, int y1, int w1, int h1, int x2, int y2, int w2, int h2) {
+    const int tol = 8;
+    return abs(x1 - x2) <= tol && abs(y1 - y2) <= tol &&
+           abs(w1 - w2) <= tol && abs(h1 - h2) <= tol;
+}
+
+static int update_crop_for_frame_locked(OLNative *n, const uint8_t *bgra, int w, int h, int stride, int force_scan) {
+    if (!n || w <= 0 || h <= 0) return 0;
+    if (n->crop_w <= 0 || n->crop_h <= 0 ||
+        n->crop_x + n->crop_w > w || n->crop_y + n->crop_h > h ||
+        !n->auto_crop_enabled) {
+        int changed = (n->crop_x != 0 || n->crop_y != 0 || n->crop_w != w || n->crop_h != h);
+        n->crop_x = 0;
+        n->crop_y = 0;
+        n->crop_w = w;
+        n->crop_h = h;
+        n->pending_crop_count = 0;
+        if (!n->auto_crop_enabled) return changed;
+    }
+    if (!n->auto_crop_enabled || !bgra) return 0;
+
+    n->crop_scan_counter++;
+    if (!force_scan && (n->crop_scan_counter % 8) != 1 && n->crop_w > 0) {
+        return 0;
+    }
+
+    int cx = 0, cy = 0, cw = w, ch = h;
+    if (!detect_bgra_black_bars(bgra, w, h, stride, &cx, &cy, &cw, &ch)) {
+        return 0;
+    }
+
+    if (n->crop_w == w && n->crop_h == h && n->crop_x == 0 && n->crop_y == 0 && n->pending_crop_count == 0 && force_scan) {
+        if (cx != 0 || cy != 0 || cw != w || ch != h) {
+            n->crop_x = cx; n->crop_y = cy; n->crop_w = cw; n->crop_h = ch;
+            return 1;
+        }
+        return 0;
+    }
+
+    if (crop_within_tol(cx, cy, cw, ch, n->crop_x, n->crop_y, n->crop_w, n->crop_h)) {
+        n->pending_crop_count = 0;
+        return 0;
+    }
+
+    int expanding = (cx < n->crop_x || cy < n->crop_y ||
+                     (cx + cw) > (n->crop_x + n->crop_w) ||
+                     (cy + ch) > (n->crop_y + n->crop_h));
+    int needed = expanding ? 2 : 4;
+    if (force_scan && n->crop_x == 0 && n->crop_y == 0 && n->crop_w == w && n->crop_h == h) {
+        needed = 1;
+    }
+
+    if (n->pending_crop_count > 0 &&
+        crop_within_tol(cx, cy, cw, ch, n->pending_crop_x, n->pending_crop_y, n->pending_crop_w, n->pending_crop_h)) {
+        n->pending_crop_count++;
+    } else {
+        n->pending_crop_x = cx;
+        n->pending_crop_y = cy;
+        n->pending_crop_w = cw;
+        n->pending_crop_h = ch;
+        n->pending_crop_count = 1;
+    }
+
+    if (n->pending_crop_count >= needed) {
+        n->crop_x = cx;
+        n->crop_y = cy;
+        n->crop_w = cw;
+        n->crop_h = ch;
+        n->pending_crop_count = 0;
+        return 1;
+    }
+    return 0;
+}
 
 // ============================================================================
 // Allocation, UTF-8 / UTF-16 & Console Helpers
@@ -247,6 +430,8 @@ static LRESULT CALLBACK msg_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             OLNative *n = f->n;
             if (InterlockedCompareExchange(&n->active, 0, 0)) {
                 EnterCriticalSection(&n->lock);
+                int prev_w = n->last_frame_width;
+                int prev_h = n->last_frame_height;
                 free(n->last_frame_bytes);
                 n->last_frame_bytes = f->pixels;
                 f->pixels = NULL;
@@ -257,6 +442,11 @@ static LRESULT CALLBACK msg_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                 int first_frame = !n->got_frame;
                 if (first_frame) n->got_frame = 1;
                 const uint8_t *frame_ptr = n->last_frame_bytes;
+                int crop_changed = update_crop_for_frame_locked(
+                    n, frame_ptr, f->width, f->height, f->stride,
+                    first_frame || prev_w != f->width || prev_h != f->height
+                );
+                int cx = n->crop_x, cy = n->crop_y, cw = n->crop_w, ch = n->crop_h;
                 LeaveCriticalSection(&n->lock);
 
                 if (frame_ptr) {
@@ -264,6 +454,11 @@ static LRESULT CALLBACK msg_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                     if (n->frame_cb) {
                         n->frame_cb(frame_ptr, f->width, f->height, f->stride, n->frame_context);
                     }
+                }
+                if (crop_changed && n->callback) {
+                    char crop_buf[96];
+                    snprintf(crop_buf, sizeof(crop_buf), "%d,%d,%d,%d,%d,%d", cx, cy, cw, ch, f->width, f->height);
+                    n->callback("crop", crop_buf, 0, n->context);
                 }
                 if (first_frame && n->callback) {
                     n->callback("frame", "Native WebRTC video connected", 0, n->context);
@@ -679,10 +874,10 @@ static int probe_untrusted_certificate(OLNative *n, HINTERNET hConnect, const Pa
 }
 
 static HINTERNET open_winhttp_session(void) {
-    HINTERNET hSession = WinHttpOpen(L"Overlook/1.0.2 (Windows)", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    HINTERNET hSession = WinHttpOpen(L"Overlook/1.1.0 (Windows)", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession) {
-        hSession = WinHttpOpen(L"Overlook/1.0.2 (Windows)", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+        hSession = WinHttpOpen(L"Overlook/1.1.0 (Windows)", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     }
     if (hSession) {
@@ -1614,6 +1809,109 @@ void ol_native_geometry(OLNative *n, double *width, double *height, double *vide
     LeaveCriticalSection(&n->lock);
 }
 
+void ol_native_set_auto_crop(OLNative *n, int enabled) {
+    if (!n) return;
+    EnterCriticalSection(&n->lock);
+    n->auto_crop_enabled = enabled ? 1 : 0;
+    n->crop_scan_counter = 0;
+    n->pending_crop_count = 0;
+    int fw = n->last_frame_width;
+    int fh = n->last_frame_height;
+    int stride = n->last_frame_stride;
+    int changed = 0;
+    if (fw > 0 && fh > 0) {
+        changed = update_crop_for_frame_locked(n, n->last_frame_bytes, fw, fh, stride, 1);
+    }
+    int cx = n->crop_x, cy = n->crop_y, cw = n->crop_w, ch = n->crop_h;
+    LeaveCriticalSection(&n->lock);
+    if (changed && n->callback) {
+        char crop_buf[96];
+        snprintf(crop_buf, sizeof(crop_buf), "%d,%d,%d,%d,%d,%d", cx, cy, cw, ch, fw, fh);
+        n->callback("crop", crop_buf, 0, n->context);
+    }
+    if (g_video_hwnd && IsWindowVisible(g_video_hwnd)) {
+        InvalidateRect(g_video_hwnd, NULL, FALSE);
+    }
+}
+
+int ol_native_get_auto_crop(OLNative *n) {
+    if (!n) return 0;
+    EnterCriticalSection(&n->lock);
+    int enabled = n->auto_crop_enabled;
+    LeaveCriticalSection(&n->lock);
+    return enabled;
+}
+
+void ol_native_crop_rect(OLNative *n, int *x, int *y, int *width, int *height, int *frame_width, int *frame_height) {
+    if (!n) return;
+    EnterCriticalSection(&n->lock);
+    int fw = n->last_frame_width;
+    int fh = n->last_frame_height;
+    int cx = (n->auto_crop_enabled && n->crop_w > 0 && n->crop_h > 0) ? n->crop_x : 0;
+    int cy = (n->auto_crop_enabled && n->crop_w > 0 && n->crop_h > 0) ? n->crop_y : 0;
+    int cw = (n->auto_crop_enabled && n->crop_w > 0 && n->crop_h > 0) ? n->crop_w : fw;
+    int ch = (n->auto_crop_enabled && n->crop_w > 0 && n->crop_h > 0) ? n->crop_h : fh;
+    LeaveCriticalSection(&n->lock);
+    if (x) *x = cx;
+    if (y) *y = cy;
+    if (width) *width = cw;
+    if (height) *height = ch;
+    if (frame_width) *frame_width = fw;
+    if (frame_height) *frame_height = fh;
+}
+
+void ol_native_reset_crop(OLNative *n) {
+    if (!n) return;
+    EnterCriticalSection(&n->lock);
+    int fw = n->last_frame_width;
+    int fh = n->last_frame_height;
+    int changed = (n->crop_x != 0 || n->crop_y != 0 || n->crop_w != fw || n->crop_h != fh);
+    n->crop_x = 0;
+    n->crop_y = 0;
+    n->crop_w = fw;
+    n->crop_h = fh;
+    n->pending_crop_count = 0;
+    LeaveCriticalSection(&n->lock);
+    if (changed && fw > 0 && fh > 0 && n->callback) {
+        char crop_buf[96];
+        snprintf(crop_buf, sizeof(crop_buf), "0,0,%d,%d,%d,%d", fw, fh, fw, fh);
+        n->callback("crop", crop_buf, 0, n->context);
+    }
+    if (g_video_hwnd && IsWindowVisible(g_video_hwnd)) {
+        InvalidateRect(g_video_hwnd, NULL, FALSE);
+    }
+}
+
+void ol_native_inject_frame(OLNative *n, const uint8_t *bgra, int width, int height, int stride) {
+    if (!n || !bgra || width <= 0 || height <= 0 || stride < width * 4) return;
+    size_t bytes = (size_t)stride * (size_t)height;
+    uint8_t *copy = (uint8_t *)malloc(bytes);
+    if (!copy) return;
+    memcpy(copy, bgra, bytes);
+    EnterCriticalSection(&n->lock);
+    free(n->last_frame_bytes);
+    n->last_frame_bytes = copy;
+    n->last_frame_width = width;
+    n->last_frame_height = height;
+    n->last_frame_stride = stride;
+    int first_frame = !n->got_frame;
+    if (first_frame) n->got_frame = 1;
+    int changed = update_crop_for_frame_locked(n, n->last_frame_bytes, width, height, stride, 1);
+    int cx = n->crop_x, cy = n->crop_y, cw = n->crop_w, ch = n->crop_h;
+    LeaveCriticalSection(&n->lock);
+    if (changed && n->callback) {
+        char crop_buf[96];
+        snprintf(crop_buf, sizeof(crop_buf), "%d,%d,%d,%d,%d,%d", cx, cy, cw, ch, width, height);
+        n->callback("crop", crop_buf, 0, n->context);
+    }
+    if (first_frame && n->callback) {
+        n->callback("frame", "Synthetic test frame", 0, n->context);
+    }
+    if (g_video_hwnd && IsWindowVisible(g_video_hwnd)) {
+        InvalidateRect(g_video_hwnd, NULL, FALSE);
+    }
+}
+
 void ol_native_focus(OLNative *n, int focused) {
     if (!n) return;
     int next = focused ? 1 : 0;
@@ -1865,6 +2163,11 @@ void ol_win_quit_message_loop(int exit_code) {
 #define ID_BTN_FULLSCREEN   2020
 #define ID_BTN_DISCONNECT   2021
 #define ID_BTN_SIDEBAR      2022
+#define ID_BTN_CROP         2023
+#define ID_BTN_MINI         2024
+#define ID_BTN_MINI_CROP    2025
+#define ID_BTN_MINI_MAX     2026
+#define ID_BTN_MINI_EXIT    2027
 
 static HWND g_lbl_header_title = NULL;
 static HWND g_lbl_header_sub = NULL;
@@ -1894,6 +2197,11 @@ static HWND g_btn_paste = NULL;
 static HWND g_btn_cad = NULL;
 static HWND g_btn_fullscreen = NULL;
 static HWND g_btn_disconnect = NULL;
+static HWND g_btn_crop = NULL;
+static HWND g_btn_mini = NULL;
+static HWND g_btn_mini_crop = NULL;
+static HWND g_btn_mini_max = NULL;
+static HWND g_btn_mini_exit = NULL;
 
 static HFONT g_font_regular = NULL;
 static HFONT g_font_bold = NULL;
@@ -1909,9 +2217,13 @@ static void *g_gui_ctx = NULL;
 static OLNative *g_video_native = NULL;
 static int g_is_session_mode = 0;
 static int g_is_fullscreen = 0;
+static int g_is_mini_mode = 0;
+static int g_is_auto_crop = 0;
 static int g_fullscreen_hint_visible = 0;
 static int g_sidebar_visible = 1;
 static WINDOWPLACEMENT g_prev_placement = { sizeof(WINDOWPLACEMENT) };
+static WINDOWPLACEMENT g_pre_mini_placement = { sizeof(WINDOWPLACEMENT) };
+static RECT g_mini_bar_rect = {0};
 static int g_mouse_buttons_mask = 0;
 static int g_last_list_sel = LB_ERR;
 static ULONGLONG g_last_sel_ms = 0;
@@ -1929,8 +2241,23 @@ static HWND g_sidebar_heading = NULL, g_empty_devices = NULL;
 static int ui_px(int value) { return MulDiv(value, (int)g_ui_dpi, 96); }
 
 static int sidebar_width(int logical_w) {
-    if (g_is_fullscreen || !g_sidebar_visible) return 0;
+    if (g_is_fullscreen || g_is_mini_mode || !g_sidebar_visible) return 0;
     return logical_w < 1000 ? 208 : 248;
+}
+
+static void update_crop_and_mini_buttons(void) {
+    if (g_btn_crop) {
+        SetWindowTextW(g_btn_crop, g_is_auto_crop ? L"Crop: On" : L"Crop");
+        InvalidateRect(g_btn_crop, NULL, FALSE);
+    }
+    if (g_btn_mini_crop) {
+        SetWindowTextW(g_btn_mini_crop, g_is_auto_crop ? L"Crop \u2713" : L"Crop");
+        InvalidateRect(g_btn_mini_crop, NULL, FALSE);
+    }
+    if (g_btn_mini_max && g_main_hwnd) {
+        SetWindowTextW(g_btn_mini_max, IsZoomed(g_main_hwnd) ? L"Restore" : L"Max");
+        InvalidateRect(g_btn_mini_max, NULL, FALSE);
+    }
 }
 
 static void update_sidebar_button_state(void) {
@@ -2173,7 +2500,8 @@ static void draw_control(const DRAWITEMSTRUCT *draw) {
         return;
     }
 
-    BOOL primary = draw->hwndItem == g_btn_connect;
+    BOOL primary = (draw->hwndItem == g_btn_connect) ||
+                   (g_is_auto_crop && (draw->hwndItem == g_btn_crop || draw->hwndItem == g_btn_mini_crop));
     BOOL disabled = (draw->itemState & ODS_DISABLED) != 0;
     BOOL hover = GetPropW(draw->hwndItem, L"OverlookHover") != NULL;
     COLORREF fill = primary ? g_accent : g_card;
@@ -2293,13 +2621,23 @@ static LRESULT CALLBACK video_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             EnterCriticalSection(&n->lock);
             int fw = n->last_frame_width;
             int fh = n->last_frame_height;
+            int stride = n->last_frame_stride > 0 ? n->last_frame_stride : fw * 4;
             const uint8_t *pixels = n->last_frame_bytes;
-            if (pixels && fw > 0 && fh > 0) {
-                double scaleX = (double)cw / (double)fw;
-                double scaleY = (double)ch / (double)fh;
+            int sx = 0, sy = 0, sw = fw, sh = fh;
+            if (n->auto_crop_enabled && n->crop_w > 0 && n->crop_h > 0 &&
+                n->crop_x >= 0 && n->crop_y >= 0 &&
+                n->crop_x + n->crop_w <= fw && n->crop_y + n->crop_h <= fh) {
+                sx = n->crop_x;
+                sy = n->crop_y;
+                sw = n->crop_w;
+                sh = n->crop_h;
+            }
+            if (pixels && fw > 0 && fh > 0 && sw > 0 && sh > 0) {
+                double scaleX = (double)cw / (double)sw;
+                double scaleY = (double)ch / (double)sh;
                 double scale = scaleX < scaleY ? scaleX : scaleY;
-                int dw = (int)(fw * scale);
-                int dh = (int)(fh * scale);
+                int dw = (int)(sw * scale);
+                int dh = (int)(sh * scale);
                 int dx = (cw - dw) / 2;
                 int dy = (ch - dh) / 2;
 
@@ -2319,15 +2657,16 @@ static LRESULT CALLBACK video_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 BITMAPINFO bmi;
                 ZeroMemory(&bmi, sizeof(bmi));
                 bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-                bmi.bmiHeader.biWidth = fw;
-                bmi.bmiHeader.biHeight = -fh;
+                bmi.bmiHeader.biWidth = stride / 4;
+                bmi.bmiHeader.biHeight = -sh;
                 bmi.bmiHeader.biPlanes = 1;
                 bmi.bmiHeader.biBitCount = 32;
                 bmi.bmiHeader.biCompression = BI_RGB;
 
+                const uint8_t *src_rows = pixels + (size_t)sy * (size_t)stride;
                 SetStretchBltMode(hdc, HALFTONE);
                 SetBrushOrgEx(hdc, 0, 0, NULL);
-                StretchDIBits(hdc, dx, dy, dw, dh, 0, 0, fw, fh, pixels, &bmi, DIB_RGB_COLORS, SRCCOPY);
+                StretchDIBits(hdc, dx, dy, dw, dh, sx, 0, sw, sh, src_rows, &bmi, DIB_RGB_COLORS, SRCCOPY);
                 painted = 1;
             }
             LeaveCriticalSection(&n->lock);
@@ -2495,6 +2834,21 @@ static int route_gui_message(MSG *msg) {
         SendMessageW(g_main_hwnd, WM_COMMAND, ID_BTN_SIDEBAR, 0);
         return 1;
     }
+    if (msg->message == WM_KEYDOWN && !g_captured_native && g_is_session_mode &&
+        (msg->hwnd == g_main_hwnd || IsChild(g_main_hwnd, msg->hwnd)) &&
+        (GetKeyState(VK_CONTROL) & 0x8000) &&
+        (GetKeyState(VK_SHIFT) & 0x8000) &&
+        !(GetKeyState(VK_MENU) & 0x8000) &&
+        (msg->lParam & (1u << 30)) == 0) {
+        if (msg->wParam == 'M') {
+            SendMessageW(g_main_hwnd, WM_COMMAND, ID_BTN_MINI, 0);
+            return 1;
+        }
+        if (msg->wParam == 'C') {
+            SendMessageW(g_main_hwnd, WM_COMMAND, ID_BTN_CROP, 0);
+            return 1;
+        }
+    }
     if (msg->message == WM_KEYDOWN && msg->wParam == VK_RETURN && !g_is_session_mode) {
         wchar_t cls[32] = {0};
         HWND focused = GetFocus();
@@ -2513,16 +2867,19 @@ static void layout_main_window(HWND hwnd) {
     int w = MulDiv(rc.right, 96, (int)g_ui_dpi);
     int h = MulDiv(rc.bottom, 96, (int)g_ui_dpi) - (g_is_fullscreen ? 0 : 40);
     if (w <= 0 || h <= 0 || !g_btn_connect) return;
+
+    int miniActive = (g_is_mini_mode && g_is_session_mode && !g_is_fullscreen);
     int sidebar = sidebar_width(w);
-    int header = g_is_fullscreen ? 0 : 76, footer = g_is_fullscreen ? 0 : 36;
-    int showChrome = g_is_fullscreen ? SW_HIDE : SW_SHOW;
-    int showSidebar = (!g_is_fullscreen && g_sidebar_visible) ? SW_SHOW : SW_HIDE;
+    int header = (g_is_fullscreen || miniActive) ? 0 : 76;
+    int footer = (g_is_fullscreen || miniActive) ? 0 : 36;
+    int showChrome = (g_is_fullscreen || miniActive) ? SW_HIDE : SW_SHOW;
+    int showSidebar = (!g_is_fullscreen && !miniActive && g_sidebar_visible) ? SW_SHOW : SW_HIDE;
     HWND sidebarControls[] = {
         g_sidebar_heading, g_btn_new_conn, g_btn_remove_dev, g_list_devices
     };
     for (int i = 0; i < 4; i++) ShowWindow(sidebarControls[i], showSidebar);
     ShowWindow(g_empty_devices,
-               (!g_is_fullscreen && g_sidebar_visible && SendMessageW(g_list_devices, LB_GETCOUNT, 0, 0) == 0)
+               (showSidebar == SW_SHOW && SendMessageW(g_list_devices, LB_GETCOUNT, 0, 0) == 0)
                    ? SW_SHOW : SW_HIDE);
     EnableWindow(g_btn_remove_dev, SendMessageW(g_list_devices, LB_GETCURSEL, 0, 0) != LB_ERR);
 
@@ -2551,12 +2908,13 @@ static void layout_main_window(HWND hwnd) {
 
     HWND commands[] = {
         g_btn_screenshot, g_btn_record, g_btn_ocr, g_btn_paste,
-        g_btn_cad, g_btn_fullscreen, g_btn_disconnect
+        g_btn_crop, g_btn_mini, g_btn_cad, g_btn_fullscreen, g_btn_disconnect
     };
-    int widths[] = { 88, 72, 60, 64, 104, 124, 100 };
+    int widths[] = { 88, 72, 56, 60, 78, 60, 100, 124, 96 };
     int x = sidebar + 20, y = header + 12, toolbar = 0;
-    for (int i = 0; i < 7; i++) {
-        ShowWindow(commands[i], g_is_session_mode && !g_is_fullscreen ? SW_SHOW : SW_HIDE);
+    int showNormalToolbar = (g_is_session_mode && !g_is_fullscreen && !miniActive);
+    for (int i = 0; i < 9; i++) {
+        ShowWindow(commands[i], showNormalToolbar ? SW_SHOW : SW_HIDE);
         if (x + widths[i] > w - 20) {
             x = sidebar + 20;
             y += 44;
@@ -2564,13 +2922,45 @@ static void layout_main_window(HWND hwnd) {
         place(commands[i], x, y, widths[i], 34);
         x += widths[i] + 8;
     }
-    if (g_is_session_mode && !g_is_fullscreen) toolbar = y - header + 48;
+    if (showNormalToolbar) toolbar = y - header + 48;
+
+    if (miniActive) {
+        int barH = 34;
+        SetRect(&g_mini_bar_rect, 0, ui_px(40), ui_px(w), ui_px(40 + barH));
+        int gap = 6;
+        int pad = 8;
+        int usable = w - pad * 2 - gap * 2;
+        int cwCrop = 66, cwMax = 58, cwExit = 64;
+        int totalBtn = cwCrop + cwMax + cwExit;
+        if (usable > 60 && totalBtn > usable) {
+            cwCrop = (usable * cwCrop) / totalBtn;
+            cwMax = (usable * cwMax) / totalBtn;
+            cwExit = usable - cwCrop - cwMax;
+        }
+        int bx = w - pad - (cwCrop + cwMax + cwExit + gap * 2);
+        if (bx < pad) bx = pad;
+        ShowWindow(g_btn_mini_crop, SW_SHOW);
+        ShowWindow(g_btn_mini_max, SW_SHOW);
+        ShowWindow(g_btn_mini_exit, SW_SHOW);
+        place(g_btn_mini_crop, bx, 4, cwCrop, 26);
+        place(g_btn_mini_max, bx + cwCrop + gap, 4, cwMax, 26);
+        place(g_btn_mini_exit, bx + cwCrop + gap + cwMax + gap, 4, cwExit, 26);
+        toolbar = barH;
+    } else {
+        SetRectEmpty(&g_mini_bar_rect);
+        if (g_btn_mini_crop) ShowWindow(g_btn_mini_crop, SW_HIDE);
+        if (g_btn_mini_max) ShowWindow(g_btn_mini_max, SW_HIDE);
+        if (g_btn_mini_exit) ShowWindow(g_btn_mini_exit, SW_HIDE);
+    }
+
     ShowWindow(g_video_hwnd, g_is_session_mode ? SW_SHOW : SW_HIDE);
     for (int i = 0; i < g_form_control_count; i++) {
         ShowWindow(g_form_controls[i], g_is_session_mode ? SW_HIDE : SW_SHOW);
     }
     if (g_is_session_mode) {
-        place(g_video_hwnd, sidebar, header + toolbar, w - sidebar, h - header - toolbar - footer);
+        int vh = h - header - toolbar - footer;
+        if (vh < 0) vh = 0;
+        place(g_video_hwnd, sidebar, header + toolbar, w - sidebar, vh);
         SetRectEmpty(&g_connection_card);
     } else {
         int cardW = w - sidebar - 48;
@@ -2598,6 +2988,7 @@ static void layout_main_window(HWND hwnd) {
         place(g_btn_connect, fx, fy + 400, half, 36);
         place(g_btn_web, fx + half + 16, fy + 400, half, 36);
     }
+    update_crop_and_mini_buttons();
     InvalidateRect(hwnd, NULL, FALSE);
 }
 
@@ -2685,6 +3076,15 @@ static void paint_main_surface(HWND hwnd, HDC dc, RECT client) {
     if (!g_is_session_mode && !IsRectEmpty(&g_connection_card)) {
         rounded(dc, g_connection_card, g_card, g_border, 16);
     }
+    if (!g_is_fullscreen && g_is_mini_mode && g_is_session_mode && !IsRectEmpty(&g_mini_bar_rect)) {
+        FillRect(dc, &g_mini_bar_rect, g_brush_card);
+        HPEN pen = CreatePen(PS_SOLID, 1, g_border);
+        HGDIOBJ oldPen = SelectObject(dc, pen);
+        MoveToEx(dc, g_mini_bar_rect.left, g_mini_bar_rect.bottom - 1, NULL);
+        LineTo(dc, g_mini_bar_rect.right, g_mini_bar_rect.bottom - 1);
+        SelectObject(dc, oldPen);
+        DeleteObject(pen);
+    }
     int sidebar = sidebar_width(MulDiv(client.right, 96, (int)g_ui_dpi));
     if (sidebar > 0) {
         HPEN pen = CreatePen(PS_SOLID, 1, g_border);
@@ -2758,8 +3158,16 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         return 0;
     case WM_GETMINMAXINFO: {
         MINMAXINFO *info = (MINMAXINFO *)lParam;
-        info->ptMinTrackSize.x = ui_px(800);
-        info->ptMinTrackSize.y = ui_px(720);
+        if (g_is_mini_mode && g_is_session_mode) {
+            info->ptMinTrackSize.x = ui_px(216);
+            info->ptMinTrackSize.y = ui_px(220);
+        } else if (g_is_session_mode) {
+            info->ptMinTrackSize.x = ui_px(320);
+            info->ptMinTrackSize.y = ui_px(280);
+        } else {
+            info->ptMinTrackSize.x = ui_px(800);
+            info->ptMinTrackSize.y = ui_px(720);
+        }
         return 0;
     }
     case WM_DPICHANGED: {
@@ -2871,6 +3279,11 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         case ID_BTN_RECORD:     g_gui_cb("record", 0, g_gui_ctx); return 0;
         case ID_BTN_OCR:        g_gui_cb("ocr", 0, g_gui_ctx); return 0;
         case ID_BTN_PASTE:      g_gui_cb("paste-remote", 0, g_gui_ctx); return 0;
+        case ID_BTN_CROP:
+        case ID_BTN_MINI_CROP:  g_gui_cb("toggle-crop", 0, g_gui_ctx); return 0;
+        case ID_BTN_MINI:
+        case ID_BTN_MINI_EXIT:  g_gui_cb("toggle-mini", 0, g_gui_ctx); return 0;
+        case ID_BTN_MINI_MAX:   g_gui_cb("toggle-maximize", 0, g_gui_ctx); return 0;
         case ID_BTN_CAD:        g_gui_cb("send-ctrl-alt-delete", 0, g_gui_ctx); return 0;
         case ID_BTN_FULLSCREEN: g_gui_cb("fullscreen", 0, g_gui_ctx); return 0;
         case ID_BTN_DISCONNECT: g_gui_cb("disconnect", 0, g_gui_ctx); return 0;
@@ -2915,13 +3328,21 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         g_btn_remove_dev = NULL;
         g_btn_connect = NULL;
         g_btn_record = NULL;
+        g_btn_crop = NULL;
+        g_btn_mini = NULL;
+        g_btn_mini_crop = NULL;
+        g_btn_mini_max = NULL;
+        g_btn_mini_exit = NULL;
         g_lbl_header_title = NULL;
         g_lbl_header_sub = NULL;
         g_lbl_status_toast = NULL;
         g_form_control_count = 0;
         g_sidebar_visible = 1;
         g_is_fullscreen = 0;
+        g_is_mini_mode = 0;
+        g_is_auto_crop = 0;
         g_is_session_mode = 0;
+        SetRectEmpty(&g_mini_bar_rect);
         g_main_hwnd = NULL;
         g_video_hwnd = NULL;
         PostQuitMessage(0);
@@ -3006,14 +3427,20 @@ void ol_win_gui_init(OLWinUICommandCallback callback, void *context) {
     g_btn_record = CreateWindowExW(0, L"BUTTON", L"Record", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, g_main_hwnd, (HMENU)ID_BTN_RECORD, hInst, NULL);
     g_btn_ocr = CreateWindowExW(0, L"BUTTON", L"OCR", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, g_main_hwnd, (HMENU)ID_BTN_OCR, hInst, NULL);
     g_btn_paste = CreateWindowExW(0, L"BUTTON", L"Paste", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, g_main_hwnd, (HMENU)ID_BTN_PASTE, hInst, NULL);
+    g_btn_crop = CreateWindowExW(0, L"BUTTON", L"Crop", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, g_main_hwnd, (HMENU)ID_BTN_CROP, hInst, NULL);
+    g_btn_mini = CreateWindowExW(0, L"BUTTON", L"Mini", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, g_main_hwnd, (HMENU)ID_BTN_MINI, hInst, NULL);
     g_btn_cad = CreateWindowExW(0, L"BUTTON", L"Ctrl+Alt+Del", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, g_main_hwnd, (HMENU)ID_BTN_CAD, hInst, NULL);
     g_btn_fullscreen = CreateWindowExW(0, L"BUTTON", L"Fullscreen (F11)", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, g_main_hwnd, (HMENU)ID_BTN_FULLSCREEN, hInst, NULL);
     g_btn_disconnect = CreateWindowExW(0, L"BUTTON", L"Disconnect", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, g_main_hwnd, (HMENU)ID_BTN_DISCONNECT, hInst, NULL);
+    g_btn_mini_crop = CreateWindowExW(0, L"BUTTON", L"Crop", WS_CHILD | BS_PUSHBUTTON, 0, 0, 0, 0, g_main_hwnd, (HMENU)ID_BTN_MINI_CROP, hInst, NULL);
+    g_btn_mini_max = CreateWindowExW(0, L"BUTTON", L"Max", WS_CHILD | BS_PUSHBUTTON, 0, 0, 0, 0, g_main_hwnd, (HMENU)ID_BTN_MINI_MAX, hInst, NULL);
+    g_btn_mini_exit = CreateWindowExW(0, L"BUTTON", L"Normal", WS_CHILD | BS_PUSHBUTTON, 0, 0, 0, 0, g_main_hwnd, (HMENU)ID_BTN_MINI_EXIT, hInst, NULL);
 
     HWND allTop[] = {
         g_btn_sidebar, g_btn_new_conn, g_btn_remove_dev, g_list_devices, g_lbl_header_sub,
         g_btn_info, g_btn_settings, g_btn_screenshot, g_btn_record,
-        g_btn_ocr, g_btn_paste, g_btn_cad, g_btn_fullscreen, g_btn_disconnect
+        g_btn_ocr, g_btn_paste, g_btn_crop, g_btn_mini, g_btn_cad,
+        g_btn_fullscreen, g_btn_disconnect, g_btn_mini_crop, g_btn_mini_max, g_btn_mini_exit
     };
     for (size_t i = 0; i < sizeof(allTop) / sizeof(allTop[0]); i++) {
         SendMessageW(allTop[i], WM_SETFONT, (WPARAM)g_font_regular, TRUE);
@@ -3069,6 +3496,26 @@ void ol_win_gui_init(OLWinUICommandCallback callback, void *context) {
 
         ti.uId = (UINT_PTR)g_btn_fullscreen;
         ti.lpszText = L"Toggle fullscreen (F11 or Ctrl+Alt+F)";
+        SendMessageW(g_tooltip_hwnd, TTM_ADDTOOLW, 0, (LPARAM)&ti);
+
+        ti.uId = (UINT_PTR)g_btn_crop;
+        ti.lpszText = L"Crop black pillarbox/letterbox bars (Ctrl+Shift+C)";
+        SendMessageW(g_tooltip_hwnd, TTM_ADDTOOLW, 0, (LPARAM)&ti);
+
+        ti.uId = (UINT_PTR)g_btn_mini;
+        ti.lpszText = L"Switch to Mini window mode (Ctrl+Shift+M)";
+        SendMessageW(g_tooltip_hwnd, TTM_ADDTOOLW, 0, (LPARAM)&ti);
+
+        ti.uId = (UINT_PTR)g_btn_mini_crop;
+        ti.lpszText = L"Crop black bars";
+        SendMessageW(g_tooltip_hwnd, TTM_ADDTOOLW, 0, (LPARAM)&ti);
+
+        ti.uId = (UINT_PTR)g_btn_mini_max;
+        ti.lpszText = L"Maximize / Restore window";
+        SendMessageW(g_tooltip_hwnd, TTM_ADDTOOLW, 0, (LPARAM)&ti);
+
+        ti.uId = (UINT_PTR)g_btn_mini_exit;
+        ti.lpszText = L"Return to full Overlook window (Ctrl+Shift+M)";
         SendMessageW(g_tooltip_hwnd, TTM_ADDTOOLW, 0, (LPARAM)&ti);
     }
 
@@ -3168,6 +3615,76 @@ int ol_win_gui_is_sidebar_visible(void) {
     return g_sidebar_visible;
 }
 
+void ol_win_gui_set_auto_crop(int enabled) {
+    g_is_auto_crop = enabled ? 1 : 0;
+    update_crop_and_mini_buttons();
+}
+
+void ol_win_gui_set_mini_mode(int enabled) {
+    int want = enabled ? 1 : 0;
+    if (want == g_is_mini_mode) return;
+    if (!g_main_hwnd) {
+        g_is_mini_mode = want;
+        return;
+    }
+    if (want) {
+        if (g_is_fullscreen) {
+            ol_win_gui_set_fullscreen(0);
+        }
+        g_pre_mini_placement.length = sizeof(WINDOWPLACEMENT);
+        GetWindowPlacement(g_main_hwnd, &g_pre_mini_placement);
+        if (IsZoomed(g_main_hwnd)) {
+            ShowWindow(g_main_hwnd, SW_RESTORE);
+        }
+        g_is_mini_mode = 1;
+    } else {
+        g_is_mini_mode = 0;
+        if (g_pre_mini_placement.length == sizeof(WINDOWPLACEMENT)) {
+            if (!IsWindowVisible(g_main_hwnd)) {
+                g_pre_mini_placement.showCmd = SW_HIDE;
+            }
+            SetWindowPlacement(g_main_hwnd, &g_pre_mini_placement);
+        }
+    }
+    layout_main_window(g_main_hwnd);
+    if (g_video_hwnd && IsWindowVisible(g_video_hwnd)) {
+        InvalidateRect(g_video_hwnd, NULL, FALSE);
+    }
+}
+
+int ol_win_gui_is_mini_mode(void) {
+    return g_is_mini_mode;
+}
+
+void ol_win_gui_toggle_maximize(void) {
+    if (!g_main_hwnd) return;
+    if (IsZoomed(g_main_hwnd)) {
+        ShowWindow(g_main_hwnd, SW_RESTORE);
+    } else {
+        ShowWindow(g_main_hwnd, SW_MAXIMIZE);
+    }
+    update_crop_and_mini_buttons();
+}
+
+int ol_win_gui_is_maximized(void) {
+    if (!g_main_hwnd) return 0;
+    return IsZoomed(g_main_hwnd) ? 1 : 0;
+}
+
+void ol_win_gui_get_window_size(int *width, int *height) {
+    if (!g_main_hwnd) {
+        if (width) *width = 0;
+        if (height) *height = 0;
+        return;
+    }
+    RECT rc = {0};
+    GetWindowRect(g_main_hwnd, &rc);
+    int logicalW = MulDiv(rc.right - rc.left, 96, (int)(g_ui_dpi > 0 ? g_ui_dpi : 96));
+    int logicalH = MulDiv(rc.bottom - rc.top, 96, (int)(g_ui_dpi > 0 ? g_ui_dpi : 96));
+    if (width) *width = logicalW;
+    if (height) *height = logicalH;
+}
+
 void ol_win_gui_present(void) {
     if (!g_main_hwnd) return;
     ShowWindow(g_main_hwnd, SW_SHOW);
@@ -3193,6 +3710,9 @@ void ol_win_gui_toast(const char *message) {
 void ol_win_gui_set_mode(int is_session, OLNative *native) {
     g_is_session_mode = is_session;
     if (!is_session) {
+        if (g_is_mini_mode) {
+            ol_win_gui_set_mini_mode(0);
+        }
         ol_win_gui_set_recording(0);
     }
     OLNative *old = g_video_native;

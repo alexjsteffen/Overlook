@@ -1694,9 +1694,11 @@ class InputManager: ObservableObject {
     func computeRelativeDeltaScale(viewSize: CGSize, videoSize: CGSize?) -> CGFloat {
         guard viewSize.width > 0, viewSize.height > 0,
               let videoSize, videoSize.width > 0, videoSize.height > 0 else { return 1.0 }
-        let content = videoContentRect(viewSize: viewSize, videoSize: videoSize)
+        let crop = webRTCManager?.activeVideoCrop ?? .full
+        let displayedSize = crop.effectiveSize(for: videoSize)
+        let content = videoContentRect(viewSize: viewSize, videoSize: displayedSize)
         guard content.width > 0 else { return 1.0 }
-        return videoSize.width / content.width
+        return displayedSize.width / content.width
     }
 
     // MARK: - Device events
@@ -1888,15 +1890,20 @@ class InputManager: ObservableObject {
             return CGPoint(x: clampedX, y: clampedY)
         }
 
-        let contentRect = videoContentRect(viewSize: viewSize, videoSize: videoSize)
+        let crop = webRTCManager?.activeVideoCrop ?? .full
+        let displayedSize = crop.effectiveSize(for: videoSize)
+        let contentRect = videoContentRect(viewSize: viewSize, videoSize: displayedSize)
 
         let clampedX = max(contentRect.minX, min(contentRect.maxX, pointInView.x))
         let clampedY = max(contentRect.minY, min(contentRect.maxY, pointInView.y))
 
-        let normalizedX = (clampedX - contentRect.minX) / contentRect.width
-        let normalizedY = (clampedY - contentRect.minY) / contentRect.height
+        let normalizedCropX = (clampedX - contentRect.minX) / contentRect.width
+        let normalizedCropY = (clampedY - contentRect.minY) / contentRect.height
 
-        return CGPoint(x: max(0, min(1, normalizedX)), y: max(0, min(1, normalizedY)))
+        let fullX = crop.x + normalizedCropX * crop.width
+        let fullY = crop.y + normalizedCropY * crop.height
+
+        return CGPoint(x: max(0, min(1, fullX)), y: max(0, min(1, fullY)))
     }
 
     /// The letterboxed rect the video occupies inside a view of `viewSize`.

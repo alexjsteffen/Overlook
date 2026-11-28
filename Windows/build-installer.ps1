@@ -4,12 +4,12 @@ Checks dependencies, compiles Overlook, and creates a per-user NSIS installer.
 .EXAMPLE
 .\Windows\build-installer.ps1 -CheckOnly
 .EXAMPLE
-.\Windows\build-installer.ps1 -Test -Version 1.0.2
+.\Windows\build-installer.ps1 -Test -Version 1.1.0
 #>
 [CmdletBinding()]
 param(
     [ValidateSet('debug', 'release')][string]$Configuration = 'release',
-    [ValidatePattern('^\d+\.\d+\.\d+(\.\d+)?$')][string]$Version = '1.0.2',
+    [ValidatePattern('^\d+\.\d+\.\d+(\.\d+)?$')][string]$Version = '1.1.0',
     [string]$GStreamerRoot = '',
     [switch]$CheckOnly,
     [switch]$SkipBuild,

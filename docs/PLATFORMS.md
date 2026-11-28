@@ -9,7 +9,8 @@ Overlook ships native implementations for **macOS**, **Linux**, and **Windows**.
 | Capability | macOS (`Overlook/`) | Linux (`OverlookGTK` + `CNative`) | Windows (`OverlookWinUI` + `CNativeWin`) |
 | --- | --- | --- | --- |
 | **UI Toolkit & Media Engine** | SwiftUI + AppKit, `stasel/WebRTC` (`154.0.0`, Metal), CoreAudio HAL | GTK4 + libadwaita (`1.5+`), `libsoup3`, GStreamer `webrtcbin` | Native Win32 Fluent shell (`No WinUI 3/XAML`), WinHTTP, GStreamer `webrtcbin` |
-| **Backends (GLKVM / PiKVM / NanoKVM)** | Full (`gl_webrtc` check included) | Full (`gl_webrtc` check included) | Full (`gl_webrtc` check included) |
+| **Backends (GLKVM / PiKVM / NanoKVM)** | Full (`gl_webrtc` check included) | Full (`gl_webrtc` check included) | Full (incl. GL.iNet `gl_webrtc` `/lws/ws` client-offerer on Windows) |
+| **Black-Bar Auto-Crop & Mini Mode** | Full (decoder auto-crop + compact 32pt bar w/ Crop/Max/Exit Mini + View menu) | Full (RGBA texture slice crop + draggable Mini control strip + `Ctrl+Shift+C`/`M`) | Full (BGRA DIB slice crop + draggable Mini bar w/ Crop/Max/Normal + `Ctrl+Shift+C`/`M`) |
 | **Video Streaming (Janus & NanoKVM H.264)** | Full (auto stall reconnect + wake/network recovery) | Full (manual reload `Ctrl+R`) | Full (manual reconnect) |
 | **Audio Playback & USB Microphone** | Full (dual-peer, active/all-windows playback, active-window mic, CoreAudio selector) | Not implemented (video-only) | Not implemented (video-only) |
 | **Multi-Window & Menu Bar Icon** | Multi-window (`⌘N`), 1-window-per-device, status bar popover/menu | Single window | Single window |
@@ -58,6 +59,7 @@ All intercepted macOS chords follow the active keyboard layout's characters (`Sh
 | **Captured OR Uncaptured** | `Ctrl + Left Alt + F` | Toggle or exit fullscreen anytime (`AltGr+F` still passes through to target; exiting releases held modifiers & capture) |
 | **While keyboard captured** | `Left Ctrl + Left Alt` (alone) | Release keyboard capture |
 | **While keyboard NOT captured** | `F11` | Toggle fullscreen |
+| **While keyboard NOT captured** | `Ctrl+Shift+C`, `Ctrl+Shift+M` | Crop black bars, Toggle Mini Mode |
 | **While keyboard NOT captured** | `Ctrl+N`, `Ctrl+R`, `Ctrl+W` | New connection, Reload/reconnect, Disconnect |
 | **While keyboard NOT captured** | `Ctrl+I`, `Ctrl+L`, `Ctrl+,` | Connection Information, Connection Log, Settings |
 | **While keyboard NOT captured** | `Ctrl+Shift+S`, `Ctrl+Shift+R` | Save screenshot (PNG), Start/stop recording (VA-API / SW MP4) |
@@ -71,10 +73,12 @@ All intercepted macOS chords follow the active keyboard layout's characters (`Sh
 | **Captured OR Uncaptured** | `Ctrl + Left Alt + F` | Toggle or exit fullscreen anytime (`AltGr+F` still passes through to target; exiting releases held modifiers & capture) |
 | **While keyboard captured** | `Left Ctrl + Left Alt` (alone) | Release keyboard capture |
 | **While keyboard NOT captured** | `F11` | Toggle fullscreen |
+| **While keyboard NOT captured** | `Ctrl+Shift+C`, `Ctrl+Shift+M` | Crop black bars, Toggle Mini Mode |
 | **While keyboard NOT captured** | `Ctrl+B` | Collapse or expand left saved-devices sidebar |
+| **While keyboard NOT captured** | `Ctrl+Shift+C`, `Ctrl+Shift+M` | Crop black bars, Toggle Mini Mode |
 | **Connection Form** | `Enter`, `Tab` / `Shift+Tab` | Connect (`Enter`), move focus (`Tab` / `Shift+Tab`) |
 
-> **Windows shortcut note**: Menu accelerators from the GTK port (`Ctrl+N`, `Ctrl+R`, `Ctrl+W`, `Ctrl+I`, `Ctrl+L`, `Ctrl+,`, `Ctrl+Shift+S/R/V`, `Ctrl+Q`) are not currently wired in the Win32 shell. Use the toolbar buttons (**Snapshot**, **Record**, **Paste**, **OCR**, **Settings**, **Info**, **Fullscreen (F11)**) and header buttons instead.
+> **Windows shortcut note**: Menu accelerators from the GTK port (`Ctrl+N`, `Ctrl+R`, `Ctrl+W`, `Ctrl+I`, `Ctrl+L`, `Ctrl+,`, `Ctrl+Shift+S/R/V`, `Ctrl+Q`) are not currently wired in the Win32 shell. Use the toolbar buttons (**Snapshot**, **Record**, **Paste**, **OCR**, **Crop**, **Mini**, **Settings**, **Info**, **Fullscreen (F11)**) and header buttons instead.
 
 ---
 
@@ -93,5 +97,5 @@ All intercepted macOS chords follow the active keyboard layout's characters (`Sh
 
 ### Windows
 - **Read-Only Settings & Connection Info Dialogs**: [WinUIAdapter.swift](../Windows/Sources/OverlookWinUI/WinUIAdapter.swift) renders Settings and Connection Info dialogs by flattening the virtual widget tree into plain text inside `ol_win_gui_show_dialog` (`ES_READONLY` edit box) before async network fetches return. Interactive controls inside Settings (MSD, ATX, Redfish, GPIO, Switch, Network, Streamer, OCR language, or `preferences.json` toggles) are not editable from those dialogs yet; use **Web Console** for KVM settings or edit `%APPDATA%\Overlook\preferences.json` manually for local options.
-- **Leftover GTK strings**: The About dialog (`v1.0.2`), a few UI labels (`AppImage` / `system keyring`), and `Settings` summary wording still reflect its shared GTK origin.
+- **Leftover GTK strings**: The About dialog (`v1.1.0`), a few UI labels (`AppImage` / `system keyring`), and `Settings` summary wording still reflect its shared GTK origin.
 - **No Auto-Reconnect / TURN**: Dropped WebRTC or signaling connections require manually clicking **Disconnect** / **Connect**, and direct ICE connectivity (LAN or routed VPN/Tailscale) is expected without TURN relays.

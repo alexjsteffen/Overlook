@@ -298,11 +298,28 @@ extension View {
 /// and paste; three more for panels
 /// that are one click away is a poor trade. (Same reasoning as the capture-region commands.)
 struct PanelCommands: Commands {
-    /// The key window's panels; nil, and every entry greyed out, while no console window is key.
+    /// The key window's panels and session; nil while no console window is key.
     @FocusedObject private var panels: PanelPresentation?
+    @FocusedObject private var session: ConsoleSession?
 
     var body: some Commands {
         CommandGroup(before: .toolbar) {
+            if let session {
+                Toggle("Crop Black Bars", isOn: Binding(
+                    get: { session.webRTCManager.isAutoCropEnabled },
+                    set: { _ in session.toggleAutoCrop() }
+                ))
+                .disabled(panels?.isSessionActive != true)
+
+                Toggle("Mini Mode", isOn: Binding(
+                    get: { session.isMiniMode },
+                    set: { _ in session.toggleMiniMode() }
+                ))
+                .disabled(panels?.isSessionActive != true && !session.isMiniMode)
+
+                Divider()
+            }
+
             ForEach(PanelPresentation.Panel.allCases) { panel in
                 Toggle(panel.menuTitle, isOn: Binding(
                     get: { panels?.isOpen(panel) ?? false },

@@ -317,6 +317,28 @@ class WebRTCManager: NSObject, ObservableObject {
     @Published var isConnected = false
     @Published var currentFrame: CVPixelBuffer?
     @Published var videoSize: CGSize?
+    @Published var isAutoCropEnabled = false {
+        didSet {
+            autoCropLock.withLock { autoCropEnabledLocked = isAutoCropEnabled }
+            if !isAutoCropEnabled {
+                blackBarDetector.reset()
+                if activeVideoCrop != .full {
+                    activeVideoCrop = .full
+                }
+            } else {
+                blackBarDetector.forceNextScan()
+            }
+        }
+    }
+    @Published var activeVideoCrop: VideoCropRect = .full
+
+    var effectiveVideoSize: CGSize? {
+        videoSize.map { activeVideoCrop.effectiveSize(for: $0) }
+    }
+
+    private let autoCropLock = NSLock()
+    private var autoCropEnabledLocked = false
+    private let blackBarDetector = VideoBlackBarDetector()
     /// The app's audio settings, shared by every window's manager. Audio and Microphone both take
     /// effect on the next connect (the peer connections are built then); turning either off acts
     /// at once.
@@ -2702,6 +2724,8 @@ class WebRTCManager: NSObject, ObservableObject {
         lastVideoFrameAgeSeconds = nil
         connectedIceTime = nil
         videoSize = nil
+        blackBarDetector.reset()
+        activeVideoCrop = .full
         isFrameCaptureEnabled = false
         frameMeter.setKeepsFrames(false)
         // The video view is gone too; a screenshot now would show a stream that no longer exists.
@@ -2779,6 +2803,15 @@ class WebRTCManager: NSObject, ObservableObject {
                 self.currentFrame = pixelBuffer
             }
         }
+        let cropEnabled = autoCropLock.withLock { autoCropEnabledLocked }
+        if cropEnabled, let nextCrop = blackBarDetector.considerFrame(frame) {
+            Task { @MainActor in
+                guard generation == self.connectionGeneration, self.isAutoCropEnabled else { return }
+                if self.activeVideoCrop != nextCrop {
+                    self.activeVideoCrop = nextCrop
+                }
+            }
+        }
     }
 
     nonisolated private func handleVideoSize(_ size: CGSize, generation: Int) {
@@ -2786,6 +2819,10 @@ class WebRTCManager: NSObject, ObservableObject {
             guard generation == self.connectionGeneration else { return }
             if size.width > 0, size.height > 0, self.videoSize != size {
                 self.videoSize = size
+                self.blackBarDetector.reset()
+                if self.activeVideoCrop != .full {
+                    self.activeVideoCrop = .full
+                }
             }
         }
     }
@@ -3049,6 +3086,12 @@ final class WebRTCManager: NSObject, ObservableObject {
     @Published var lastDisconnectReason: String?
     @Published var lastVideoFrameAgeSeconds: Int?
     @Published var currentFrame: CVPixelBuffer?
+    @Published var videoSize: CGSize?
+    @Published var isAutoCropEnabled = false
+    @Published var activeVideoCrop: VideoCropRect = .full
+    var effectiveVideoSize: CGSize? {
+        videoSize.map { activeVideoCrop.effectiveSize(for: $0) }
+    }
     let audioPreferences: AudioPreferences
     var audioEnabled: Bool { audioPreferences.audioEnabled }
     var micEnabled: Bool { audioPreferences.micEnabled }

@@ -26,6 +26,17 @@ static inline void ad_add_breakpoint(void *window, const char *condition, void *
     adw_application_window_add_breakpoint(ADW_APPLICATION_WINDOW(window),b);
 }
 static inline int ad_is_fullscreen(void *w) { return gtk_window_is_fullscreen(GTK_WINDOW(w)); }
+static inline int ad_is_maximized(void *w) { return gtk_window_is_maximized(GTK_WINDOW(w)); }
+static inline void ol_maximize(void *w, int enabled) { if (enabled) gtk_window_maximize(GTK_WINDOW(w)); else gtk_window_unmaximize(GTK_WINDOW(w)); }
+static inline void ol_window_size(void *w, int *width, int *height) {
+    if (width) *width = gtk_widget_get_width(GTK_WIDGET(w));
+    if (height) *height = gtk_widget_get_height(GTK_WIDGET(w));
+}
+static inline void *ol_window_handle(void *child) {
+    GtkWidget *h = gtk_window_handle_new();
+    gtk_window_handle_set_child(GTK_WINDOW_HANDLE(h), GTK_WIDGET(child));
+    return h;
+}
 static inline void ad_close(void *w) { gtk_window_close(GTK_WINDOW(w)); }
 
 static inline void *ad_toolbar_view(void) { return adw_toolbar_view_new(); }
@@ -48,6 +59,7 @@ static inline void *ad_split(void *sidebar, void *content) {
     return s;
 }
 static inline void ad_split_show(void *s, int show) { adw_overlay_split_view_set_show_sidebar(ADW_OVERLAY_SPLIT_VIEW(s), show); }
+static inline int ad_split_is_shown(void *s) { return adw_overlay_split_view_get_show_sidebar(ADW_OVERLAY_SPLIT_VIEW(s)); }
 static inline int ad_split_collapsed(void *s) { return adw_overlay_split_view_get_collapsed(ADW_OVERLAY_SPLIT_VIEW(s)); }
 static inline void ad_bind(void *source, const char *sp, void *target, const char *tp) {
     g_object_bind_property(source, sp, target, tp, G_BINDING_BIDIRECTIONAL | G_BINDING_SYNC_CREATE);
@@ -103,6 +115,8 @@ static inline void *ad_icon_button(const char *icon, const char *tooltip) {
 static inline void *ad_toggle_button(const char *icon, const char *tooltip) {
     GtkWidget *b=gtk_toggle_button_new(); gtk_button_set_icon_name(GTK_BUTTON(b), icon); gtk_widget_set_tooltip_text(b, tooltip); return b;
 }
+static inline int ad_toggle_get(void *w) { return gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(w)); }
+static inline void ad_toggle_set(void *w, int active) { gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(w), active); }
 static inline void ad_action_name(void *w, const char *action) { gtk_actionable_set_action_name(GTK_ACTIONABLE(w), action); }
 static inline void *ad_menu_button(const char *icon, const char *tooltip, void *menu, int primary) {
     GtkWidget *b=gtk_menu_button_new();

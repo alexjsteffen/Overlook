@@ -32,7 +32,7 @@ From the repository root, after closing any running `Overlook.exe`:
 # Release build and core unit tests.
 .\Windows\build.ps1 -Configuration release -Test
 
-# Run all 5 automated Windows UI, cert, sidebar, WebRTC, and capture smoke tests.
+# Run all 7 automated Windows UI, cert, sidebar, mini/crop, WebRTC, and capture smoke tests.
 .\Windows\build.ps1 -Configuration release -SmokeTest
 
 # Portable executable, Swift runtime DLLs, and bundled GStreamer plugins/DLLs in a ZIP under dist/.
@@ -74,13 +74,13 @@ From the repository root, use the installer build script:
 .\Windows\build-installer.ps1 -CheckOnly
 
 # Compile app + bundled GStreamer runtime, run core tests, stage ZIP, build Setup.exe.
-.\Windows\build-installer.ps1 -Test -Version 1.0.2
+.\Windows\build-installer.ps1 -Test -Version 1.1.0
 
 # Rebuild only the installer from the existing complete dist payload.
-.\Windows\build-installer.ps1 -SkipBuild -Version 1.0.2
+.\Windows\build-installer.ps1 -SkipBuild -Version 1.1.0
 ```
 
-Output: `dist\Overlook-1.0.2-Windows-x64-Setup.exe`. `-Configuration debug`,
+Output: `dist\Overlook-1.1.0-Windows-x64-Setup.exe`. `-Configuration debug`,
 `-GStreamerRoot <path>`, and `-SmokeTest` are forwarded to the application build.
 Version accepts three or four numeric components.
 
@@ -103,8 +103,7 @@ code signing is a separate release step.
 
 ## Native GStreamer WebRTC & Recording
 
-Both incoming offers (Janus/PiKVM/Comet) and locally generated offers (NanoKVM)
-use GStreamer's native `webrtcbin` pipeline directly in-process:
+Both incoming offers (Janus/PiKVM/Comet) and locally generated client offers (NanoKVM `/api/stream/h264` and GL.iNet Native WebRTC `gl_webrtc` `/lws/ws`) use GStreamer's native `webrtcbin` pipeline directly in-process:
 
 - **Signaling & Auth**: WinHTTP HTTPS/WebSocket with strict TOFU certificate
   pinning (certificates are probed credential-free via `HEAD /` before any
@@ -120,7 +119,7 @@ use GStreamer's native `webrtcbin` pipeline directly in-process:
   encoded RTP/ICE/DTLS loopback end-to-end; `--capture-smoke-test --non-interactive`
   verifies valid PNG screenshot and GStreamer MP4 recording output; `--sidebar-smoke-test`
   checks sidebar collapse/persistence, fullscreen restoration, and `Ctrl+Alt+F` exit;
-  `--certificate-response-smoke-test` checks TOFU pin prompts and storage.
+  `--certificate-response-smoke-test` checks TOFU pin prompts and storage; `--mini-crop-smoke-test` verifies BGRA black-bar auto-cropping, cropped HID coordinate mapping, and Mini Mode resize/maximize/restore; `--gl-webrtc-offer-smoke-test` validates GL.iNet Native WebRTC SDP offers and signaling.
 
 ## Current Limits, Settings & Shortcuts on Windows
 
@@ -146,8 +145,10 @@ use GStreamer's native `webrtcbin` pipeline directly in-process:
   - `Left Ctrl + Left Alt` (press and release alone while captured): Release keyboard capture.
   - `F11` (while uncaptured): Toggle fullscreen.
   - `Ctrl+B` (while uncaptured): Collapse or expand the left saved-devices sidebar.
+  - `Ctrl+Shift+C` (in session, while viewport uncaptured): Toggle automatic black-bar cropping (persisted as `autoCropBlackBars` in `preferences.json`).
+  - `Ctrl+Shift+M` (in session, while viewport uncaptured): Toggle Mini Mode (compact edge-to-edge video window with top **Crop**, **Max/Restore**, and **Normal** buttons and lowered portrait minimum width).
   - `Enter` (in connection fields) / `Tab` / `Shift+Tab`: Connect / move focus.
-  - Other session actions (`Snapshot`, `Record`, `Paste`, `OCR`, `Settings`, `Info`,
+  - Other session actions (`Snapshot`, `Record`, `Paste`, `OCR`, `Crop`, `Mini`, `Settings`, `Info`,
     `Fullscreen (F11)`) use the wrapping session toolbar; GTK-style menu accelerators
     (`Ctrl+N`, `Ctrl+R`, `Ctrl+,`, `Ctrl+Shift+S/R/V`, etc.) are not wired on Windows.
 

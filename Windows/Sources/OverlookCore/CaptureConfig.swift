@@ -57,6 +57,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
     public var mediaAddresses: MediaAddressesPreference
     public var wakeDisplayOnConnect: Bool
     public var sidebarCollapsed: Bool
+    public var autoCropBlackBars: Bool
 
     enum CodingKeys: String, CodingKey {
         case screenshotsFolder
@@ -70,6 +71,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         case mediaAddresses
         case wakeDisplayOnConnect
         case sidebarCollapsed
+        case autoCropBlackBars
     }
 
     public init(
@@ -83,7 +85,8 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         serverOCRLanguage: String = "eng",
         mediaAddresses: MediaAddressesPreference = .chosenNetwork,
         wakeDisplayOnConnect: Bool = true,
-        sidebarCollapsed: Bool = false
+        sidebarCollapsed: Bool = false,
+        autoCropBlackBars: Bool = false
     ) {
         self.screenshotsFolder = screenshotsFolder
         self.recordingsFolder = recordingsFolder
@@ -96,6 +99,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.mediaAddresses = mediaAddresses
         self.wakeDisplayOnConnect = wakeDisplayOnConnect
         self.sidebarCollapsed = sidebarCollapsed
+        self.autoCropBlackBars = autoCropBlackBars
     }
 
     public init(from decoder: Decoder) throws {
@@ -111,6 +115,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         mediaAddresses = (try? container.decode(MediaAddressesPreference.self, forKey: .mediaAddresses)) ?? .chosenNetwork
         wakeDisplayOnConnect = (try? container.decode(Bool.self, forKey: .wakeDisplayOnConnect)) ?? true
         sidebarCollapsed = (try? container.decode(Bool.self, forKey: .sidebarCollapsed)) ?? false
+        autoCropBlackBars = (try? container.decode(Bool.self, forKey: .autoCropBlackBars)) ?? false
     }
 
     public static var defaultScreenshotsURL: URL {

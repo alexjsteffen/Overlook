@@ -67,6 +67,8 @@ struct VideoSurfaceView: View {
                 if let videoView = webRTCManager.videoView {
                     VideoViewRepresentable(
                         videoView: videoView,
+                        videoSize: currentVideoSize(),
+                        videoCrop: webRTCManager.activeVideoCrop,
                         onMouseMove: { pointInView, deltaInView in
                             guard isPointerForTarget else { return }
                             inputManager.handleVideoMouseMove(
@@ -262,6 +264,9 @@ struct VideoSurfaceView: View {
             .onChange(of: webRTCManager.videoSize) { _, _ in
                 inputManager.updateRelativeDeltaScale(viewSize: geometry.size, videoSize: currentVideoSize())
             }
+            .onChange(of: webRTCManager.activeVideoCrop) { _, _ in
+                inputManager.updateRelativeDeltaScale(viewSize: geometry.size, videoSize: currentVideoSize())
+            }
         }
         .onChange(of: isOCRModeEnabled) { _, enabled in
             setOCRMode(enabled)
@@ -329,13 +334,15 @@ struct VideoSurfaceView: View {
 
     /// The letterboxed rect the video occupies; the whole view until the stream's size is known.
     private func videoContentRect(viewSize: CGSize) -> CGRect {
-        VideoSelectionGeometry.contentRect(viewSize: viewSize, videoSize: currentVideoSize())
+        let displayed = currentVideoSize().map { webRTCManager.activeVideoCrop.effectiveSize(for: $0) }
+        return VideoSelectionGeometry.contentRect(viewSize: viewSize, videoSize: displayed)
     }
 
     /// The rubber band in view points, clamped to the video so the black bars cannot be selected.
     private func regionSelectionRectInView(viewSize: CGSize) -> CGRect? {
         guard let start = regionDragStart, let current = regionDragCurrent else { return nil }
-        return VideoSelectionGeometry.selectionRect(from: start, to: current, viewSize: viewSize, videoSize: currentVideoSize())
+        let displayed = currentVideoSize().map { webRTCManager.activeVideoCrop.effectiveSize(for: $0) }
+        return VideoSelectionGeometry.selectionRect(from: start, to: current, viewSize: viewSize, videoSize: displayed)
     }
 
     /// View points → frame fractions (origin top-left, the frame's own orientation).
@@ -502,6 +509,8 @@ private struct PointerLockHint: View {
 #if canImport(WebRTC)
 struct VideoViewRepresentable: NSViewRepresentable {
     let videoView: RTCMTLNSVideoView
+    let videoSize: CGSize?
+    let videoCrop: VideoCropRect
     let onMouseMove: (CGPoint, CGSize) -> Void
     let onMouseButton: (MouseButton, Bool, CGPoint) -> Void
     let onScrollWheel: (ScrollWheelInput) -> Void
@@ -511,6 +520,7 @@ struct VideoViewRepresentable: NSViewRepresentable {
         container.onMouseMove = onMouseMove
         container.onMouseButton = onMouseButton
         container.onScrollWheel = onScrollWheel
+        container.updateCrop(videoCrop: videoCrop, videoSize: videoSize)
         container.embedVideoViewIfNeeded(videoView)
         return container
     }
@@ -519,6 +529,7 @@ struct VideoViewRepresentable: NSViewRepresentable {
         nsView.onMouseMove = onMouseMove
         nsView.onMouseButton = onMouseButton
         nsView.onScrollWheel = onScrollWheel
+        nsView.updateCrop(videoCrop: videoCrop, videoSize: videoSize)
         nsView.embedVideoViewIfNeeded(videoView)
     }
 }
@@ -531,16 +542,19 @@ final class TrackingContainerView: NSView {
     private var trackingAreaRef: NSTrackingArea?
 
     private weak var embeddedVideoView: RTCMTLNSVideoView?
-    private var embeddedConstraints: [NSLayoutConstraint] = []
+    private var videoCrop: VideoCropRect = .full
+    private var videoSize: CGSize?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
+        layer?.masksToBounds = true
     }
 
     required init?(coder: NSCoder) {
         super.init(coder: coder)
         wantsLayer = true
+        layer?.masksToBounds = true
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -550,6 +564,39 @@ final class TrackingContainerView: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         window?.acceptsMouseMovedEvents = true
+    }
+
+    func updateCrop(videoCrop: VideoCropRect, videoSize: CGSize?) {
+        if self.videoCrop != videoCrop || self.videoSize != videoSize {
+            self.videoCrop = videoCrop
+            self.videoSize = videoSize
+            needsLayout = true
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        guard let videoView = embeddedVideoView else { return }
+        videoView.translatesAutoresizingMaskIntoConstraints = true
+        guard bounds.width > 0, bounds.height > 0,
+              videoCrop.isCropped,
+              let videoSize, videoSize.width > 0, videoSize.height > 0 else {
+            videoView.frame = bounds
+            return
+        }
+        let effSize = videoCrop.effectiveSize(for: videoSize)
+        let contentRect = VideoSelectionGeometry.letterboxedRect(viewSize: bounds.size, videoSize: effSize)
+        guard contentRect.width > 0, contentRect.height > 0,
+              videoCrop.width > 0.001, videoCrop.height > 0.001 else {
+            videoView.frame = bounds
+            return
+        }
+        let fullW = contentRect.width / videoCrop.width
+        let fullH = contentRect.height / videoCrop.height
+        let topLeftX = contentRect.minX - videoCrop.x * fullW
+        let topLeftY = contentRect.minY - videoCrop.y * fullH
+        let appKitY = bounds.height - (topLeftY + fullH)
+        videoView.frame = NSRect(x: topLeftX, y: appKitY, width: fullW, height: fullH)
     }
 
     override func updateTrackingAreas() {
@@ -572,25 +619,13 @@ final class TrackingContainerView: NSView {
     func embedVideoViewIfNeeded(_ videoView: RTCMTLNSVideoView) {
         guard embeddedVideoView !== videoView else { return }
 
-        if !embeddedConstraints.isEmpty {
-            NSLayoutConstraint.deactivate(embeddedConstraints)
-            embeddedConstraints.removeAll()
-        }
-
         embeddedVideoView?.removeFromSuperview()
         embeddedVideoView = videoView
 
         videoView.removeFromSuperview()
         addSubview(videoView)
-
-        videoView.translatesAutoresizingMaskIntoConstraints = false
-        embeddedConstraints = [
-            videoView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            videoView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            videoView.topAnchor.constraint(equalTo: topAnchor),
-            videoView.bottomAnchor.constraint(equalTo: bottomAnchor),
-        ]
-        NSLayoutConstraint.activate(embeddedConstraints)
+        videoView.translatesAutoresizingMaskIntoConstraints = true
+        needsLayout = true
     }
 
     override func mouseMoved(with event: NSEvent) {

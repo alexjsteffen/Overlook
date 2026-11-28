@@ -21,7 +21,7 @@ Run `make` from the repository root to build the native target for your current 
 | `make test` | Run Linux SwiftPM unit tests (`OverlookCoreTests`) | Test report |
 | `make clean` | Remove `build/` and `dist/` | — |
 
-Overrides: `VERSION=0.1.1`, `PACKAGE_RELEASE=1`, `DIST_DIR=./dist`, `LINUXDEPLOY=...`, `APPIMAGETOOL=...`.
+Overrides: `VERSION=0.2.0`, `PACKAGE_RELEASE=1`, `DIST_DIR=./dist`, `LINUXDEPLOY=...`, `APPIMAGETOOL=...`.
 
 ---
 
@@ -46,7 +46,7 @@ Overrides: `VERSION=0.1.1`, `PACKAGE_RELEASE=1`, `DIST_DIR=./dist`, `LINUXDEPLOY
   # Build release + run OverlookCoreTests
   .\Windows\build.ps1 -Configuration release -Test
 
-  # Also run all 5 non-interactive Windows smoke tests
+  # Also run all 7 non-interactive Windows smoke tests
   .\Windows\build.ps1 -Configuration release -Test -SmokeTest
 
   # Bundle transitive Swift/VC++/GStreamer DLLs + gstreamer-plugins into dist\Overlook-Windows-x64.zip
@@ -54,7 +54,7 @@ Overrides: `VERSION=0.1.1`, `PACKAGE_RELEASE=1`, `DIST_DIR=./dist`, `LINUXDEPLOY
 
   # Preflight check + build NSIS per-user Setup.exe
   .\Windows\build-installer.ps1 -CheckOnly
-  .\Windows\build-installer.ps1 -Test -Version 1.0.2
+  .\Windows\build-installer.ps1 -Test -Version 1.1.0
   ```
 - See [Windows/README.md](../Windows/README.md) for custom `-GStreamerRoot`, `-SkipBuild`, and troubleshooting execution policies.
 
@@ -62,7 +62,7 @@ Overrides: `VERSION=0.1.1`, `PACKAGE_RELEASE=1`, `DIST_DIR=./dist`, `LINUXDEPLOY
 
 ## 3. Shared `OverlookCore` Sync Workflow
 
-`Linux/Sources/OverlookCore/` (12 `.swift` files) and `Linux/Tests/OverlookCoreTests/` (7 `.swift` files) are the canonical source of truth shared between Linux and Windows.
+`Linux/Sources/OverlookCore/` (14 `.swift` files) and `Linux/Tests/OverlookCoreTests/` (9 `.swift` files) are the canonical source of truth shared between Linux and Windows.
 
 - [Windows/build.ps1](../Windows/build.ps1) copies `*.swift` from `..\Linux\Sources\OverlookCore` and `..\Linux\Tests\OverlookCoreTests` into `Windows\` at build time.
 - **Maintenance rule**: Edit shared core and core test files in `Linux/` (or update both intentionally) and commit both trees together. Because `Copy-Item -Force *.swift` never deletes removed files, if a file is renamed or deleted in `Linux/`, manually remove the stale copy from `Windows/`.
@@ -76,7 +76,7 @@ Overrides: `VERSION=0.1.1`, `PACKAGE_RELEASE=1`, `DIST_DIR=./dist`, `LINUXDEPLOY
 | Suite | Framework | Files | Test Cases | Coverage Highlights |
 | --- | --- | --- | --- | --- |
 | **macOS (`OverlookTests/`)** | Swift Testing (`@Test`) | `49` (`48` test files + `TestSupport.swift`) | **888** | Audio routing/setup, CaptureManager, ConnectVia, ConnectionLog store/tagging, ConsoleSession/Window lifecycle, Device catalog/edit/identity/link/model, Discovery, Display names, HID socket/focus/mapping/scroll/scancodes, Intercepted & layout chords, JSONValue, Janus sender/signaling/transactions, MacPreferences, MediaNetwork, Mouse jiggler, Multi-address catalog, OCRManager/OCRSnippet, Panel presentation, PeerConnectionRoles, QualityPreset, RemotePaste, SessionConnect/Lifetime/Registry, SettingsDebounce/SettingsWindow, StatusMenu, StreamStats, SystemConfigWrite, VideoTrackTeardown, WakeDisplay |
-| **Shared Core (`OverlookCoreTests`)** | XCTest | `7` (mirrored on Linux & Windows) | **42** | `CertificateStoreTests` (6), `DeviceTests` (5), `HIDTests` (9), `JanusTests` (3), `KVMModelsTests` (7), `NanoKVMTests` (5), `UpstreamCongruenceTests` (7) — SHA-256 vectors, TOFU pin corruption checks, URL normalization, evdev/Win32 scancodes, `HIDCaptureChordTracker` (`Ctrl+Alt+F` / release), Janus state machine, TOTP RFC 6238 vectors, Lossless 4K GOP halving, NanoKVM AES-256-CBC & binary HID, `MediaRoute` ICE filtering, `RemotePasteChunker` grapheme safety, legacy config migration & `sidebarCollapsed` |
+| **Shared Core (`OverlookCoreTests`)** | XCTest | `9` (mirrored on Linux & Windows) | **51** | `CertificateStoreTests` (6), `DeviceTests` (5), `GLWebRTCSignalingTests` (2), `HIDTests` (9), `JanusTests` (3), `KVMModelsTests` (7), `NanoKVMTests` (5), `UpstreamCongruenceTests` (7), `VideoCropTests` (7) — SHA-256 vectors, TOFU pin corruption checks, URL normalization, GL.iNet `gl_webrtc` signaling, evdev/Win32 scancodes, `HIDCaptureChordTracker` (`Ctrl+Alt+F` / release), Janus state machine, TOTP RFC 6238 vectors, Lossless 4K GOP halving, NanoKVM AES-256-CBC & binary HID, `MediaRoute` ICE filtering, `RemotePasteChunker` grapheme safety, black-bar crop detection & HID coordinate remapping, legacy config migration & `sidebarCollapsed`/`autoCropBlackBars` |
 
 ### Built-in CLI & Smoke-Test Flags (Linux & Windows)
 
@@ -90,6 +90,8 @@ Run on Linux under headless Xvfb/DBus (`timeout 45s dbus-run-session -- xvfb-run
 | `--capture-smoke-test` | Yes | Yes | H.264 loopback + opens Info/Settings dialogs + writes & validates PNG screenshot and MP4 recording (`--non-interactive` on Windows skips modal dialogs) |
 | `--certificate-response-smoke-test` | No | Yes | Tests Win32 cert response mapping (`Always`/`Once`/`Cancel`), SHA-256 display, and `CertificateStore` persistence |
 | `--sidebar-smoke-test` | No | Yes | Tests Windows sidebar collapse/expand, `sidebarCollapsed` persistence, fullscreen restoration, `AltGr+F` passthrough, and `Ctrl+Alt+F` exit while captured |
+| `--mini-crop-smoke-test` | No | Yes | Tests BGRA black-bar auto-cropping, cropped HID coordinate mapping, Mini Mode shrinking, maximize/restore, and exit restoration on Windows |
+| `--gl-webrtc-offer-smoke-test` | No | Yes | Tests GStreamer `webrtcbin` client-offerer H.264 SDP creation and `GLWebRTCSignaling` message formatting/ICE correlation |
 | `OVERLOOK_DISABLE_WEB_CONSOLE=1` | Yes | No | Disables WebKitGTK Web Console (used by Linux AppImage) |
 
 ---
@@ -112,9 +114,9 @@ Version strings are currently maintained separately per target rather than from 
 
 | Target / Artifact | Current Version | Source File |
 | --- | --- | --- |
-| **macOS Xcode project** | `MARKETING_VERSION = 1.1`, Build `2` | [Overlook.xcodeproj/project.pbxproj](../Overlook.xcodeproj/project.pbxproj) |
+| **macOS Xcode project** | `MARKETING_VERSION = 1.2`, Build `3` | [Overlook.xcodeproj/project.pbxproj](../Overlook.xcodeproj/project.pbxproj) |
 | **Checked-in `Overlook.app`** | `1.1` (build `1`) | [Overlook.app/Contents/Info.plist](../Overlook.app/Contents/Info.plist) |
-| **Root Makefile Linux packaging** | `VERSION = 0.1.1`, `PACKAGE_RELEASE = 1` | [Makefile](../Makefile) |
-| **Linux `PKGBUILD`** | `pkgver = 0.1.1` (`pkgver()` -> `0.1.0.r<N>.g<sha>`) | [Linux/packaging/PKGBUILD](../Linux/packaging/PKGBUILD) |
-| **Linux About dialog** | `"0.3 Preview"` | [Linux/Sources/OverlookGTK/main.swift](../Linux/Sources/OverlookGTK/main.swift) |
-| **Windows build, manifest, RC, User-Agent & About** | `1.0.2` (`1.0.2.0`) | [Windows/build.ps1](../Windows/build.ps1), [build-installer.ps1](../Windows/build-installer.ps1), [Overlook.rc](../Windows/packaging/Overlook.rc), [Overlook.exe.manifest](../Windows/packaging/Overlook.exe.manifest), [NativeWin.c](../Windows/Sources/CNativeWin/NativeWin.c), [main.swift](../Windows/Sources/OverlookWinUI/main.swift) |
+| **Root Makefile Linux packaging** | `VERSION = 0.2.0`, `PACKAGE_RELEASE = 1` | [Makefile](../Makefile) |
+| **Linux `PKGBUILD`** | `pkgver = 0.2.0` (`pkgver()` -> `0.2.0.r<N>.g<sha>`) | [Linux/packaging/PKGBUILD](../Linux/packaging/PKGBUILD) |
+| **Linux About dialog** | `"0.4 Preview"` | [Linux/Sources/OverlookGTK/main.swift](../Linux/Sources/OverlookGTK/main.swift) |
+| **Windows build, manifest, RC, User-Agent & About** | `1.1.0` (`1.1.0.0`) | [Windows/build.ps1](../Windows/build.ps1), [build-installer.ps1](../Windows/build-installer.ps1), [Overlook.rc](../Windows/packaging/Overlook.rc), [Overlook.exe.manifest](../Windows/packaging/Overlook.exe.manifest), [NativeWin.c](../Windows/Sources/CNativeWin/NativeWin.c), [main.swift](../Windows/Sources/OverlookWinUI/main.swift) |

@@ -239,6 +239,28 @@ public enum VideoGeometry {
         guard (0...1).contains(nx), (0...1).contains(ny) else { return nil }
         return (Int(((nx * 2 - 1) * 32767).rounded()), Int(((ny * 2 - 1) * 32767).rounded()))
     }
+
+    public static func absolute(x: Double, y: Double, widgetWidth: Double, widgetHeight: Double,
+                                videoWidth: Double, videoHeight: Double, crop: VideoCropRect?) -> (x: Int, y: Int)? {
+        guard let crop, crop.isCropped, crop.width > 0, crop.height > 0,
+              widgetWidth > 0, widgetHeight > 0, videoWidth > 0, videoHeight > 0 else {
+            return absolute(x: x, y: y, widgetWidth: widgetWidth, widgetHeight: widgetHeight,
+                            videoWidth: videoWidth, videoHeight: videoHeight)
+        }
+        let displayedW = Double(crop.width)
+        let displayedH = Double(crop.height)
+        let scale = min(widgetWidth / displayedW, widgetHeight / displayedH)
+        let width = displayedW * scale
+        let height = displayedH * scale
+        let left = (widgetWidth - width) / 2
+        let top = (widgetHeight - height) / 2
+        let nxCrop = (x - left) / width
+        let nyCrop = (y - top) / height
+        guard (0...1).contains(nxCrop), (0...1).contains(nyCrop) else { return nil }
+        let fx = max(0, min(1, (Double(crop.x) + nxCrop * displayedW) / videoWidth))
+        let fy = max(0, min(1, (Double(crop.y) + nyCrop * displayedH) / videoHeight))
+        return (Int(((fx * 2 - 1) * 32767).rounded()), Int(((fy * 2 - 1) * 32767).rounded()))
+    }
 }
 
 public enum HIDState {

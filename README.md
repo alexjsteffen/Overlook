@@ -10,7 +10,8 @@ Overlook is a native desktop remote console for **macOS**, **Linux**, and **Wind
 
 Built around fast, low-friction “reach over and fix it” workflows—BIOS/UEFI setup, bootloaders, headless servers, and lab benches—Overlook avoids browser wrappers in favor of native WebRTC video streaming, hardware/OS-level keyboard & mouse capture, and direct KVM API integration across every platform:
 
-- **Low-latency native WebRTC video** via Janus (`/janus/ws`) and NanoKVM (`/api/stream/h264`), plus direct **Streamer HTTP Snapshots** (`/api/streamer/snapshot` and NanoKVM `/api/stream/mjpeg`).
+- **Low-latency native WebRTC video** via Janus (`/janus/ws`), GL.iNet Native WebRTC (`/lws/ws` on Windows), and NanoKVM (`/api/stream/h264`), plus direct **Streamer HTTP Snapshots** (`/api/streamer/snapshot` and NanoKVM `/api/stream/mjpeg`).
+- **Black-bar auto-cropping & compact Mini Mode** across **macOS, Linux, and Windows**: automatically trims 16:9 / 16:10 pillarbox or letterbox bars (such as portrait smartphones on GLKVM RMQ1), allows shrinking the window cleanly to just the active portrait/cropped region with accurate HID mouse mapping, and offers a compact Mini window with a slim top control bar (**Crop**, **Maximize/Restore**, **Exit Mini**).
 - **Full keyboard + mouse input capture** over binary HID WebSockets (`/api/ws`), including physical keycodes, 5-button mouse support, precision scroll accumulation, relative mouse mode (pointer-locked on macOS), live keyboard LEDs, and emulated USB/PS2 output selection.
 - **Clipboard & Text Entry bridging**:
   - **Local -> Remote paste** with grapheme-safe 512-scalar chunking (`⇧⌘V` on macOS, `Ctrl+Shift+V` on Linux, **Paste** toolbar button on Windows) via `/api/hid/print?limit=0` or NanoKVM `/api/hid/paste`, cancelling cleanly on disconnect. Plain OS copy/paste (`⌘C`/`⌘V` or `Ctrl+C`/`Ctrl+V`) passes straight through to the remote host.
@@ -34,7 +35,7 @@ Built around fast, low-friction “reach over and fix it” workflows—BIOS/UEF
 | [PiKVM, GLKVM & NanoKVM API Guide](docs/PIKVM_GLKVM_API_GUIDE.md) | Complete HTTP REST endpoints, Janus & NanoKVM signaling envelopes, and binary HID byte layouts |
 | [Platforms, Parity & Shortcuts](docs/PLATFORMS.md) | Detailed macOS / Linux / Windows feature matrix, keyboard shortcuts, and known quirks |
 | [Security, Privacy & Storage Paths](docs/SECURITY_AND_STORAGE.md) | TLS TOFU pinning, credential stores, 2FA TOTP rules, `Media Addresses` filtering, entitlements, and disk paths |
-| [Building, Packaging & Testing](docs/BUILD_AND_TESTING.md) | Build targets, `OverlookCore` Linux->Windows sync, 930 unit tests, smoke flags, CI workflows, and versions |
+| [Building, Packaging & Testing](docs/BUILD_AND_TESTING.md) | Build targets, `OverlookCore` Linux->Windows sync, 939 unit tests, smoke flags, CI workflows, and versions |
 | [Linux Port Guide](Linux/README.md) | GTK4 / libadwaita dependencies, native Linux packages, Wayland/AppImage notes, and VA-API recording |
 | [Windows Port Guide](Windows/README.md) | Swift + Win32 Fluent shell, bundled GStreamer setup, NSIS installer, and Windows behavior notes |
 
@@ -85,6 +86,7 @@ See [Architecture — How Overlook Works](docs/ARCHITECTURE.md) for the complete
 | **Multi-Address & Device Linking** | Yes (`Connect via` + cert link prompt) | Primary address in UI | Primary address in UI |
 | **Keyboard & 5-Button Mouse HID** | Yes + pointer lock (`⌃⌥` unlock) | Yes (shortcut inhibit; no pointer lock) | Yes (`WH_KEYBOARD_LL`; no pointer lock) |
 | **Fullscreen Exit Hotkey** | `⌃⌘F` (+ hover HUD) | `Ctrl+Alt+F` anytime / `F11` uncaptured | `Ctrl+Alt+F` anytime / `F11` uncaptured |
+| **Black-Bar Auto-Crop & Mini Mode** | Yes (`crop` / `pip` toolbar + View menu) | Yes (`Ctrl+Shift+C` / `Ctrl+Shift+M` + header/menu) | Yes (`Crop` / `Mini` toolbar + `Ctrl+Shift+C` / `Ctrl+Shift+M`) |
 | **Chunked Clipboard Paste** | `⇧⌘V` + Remote Text Typing | `Ctrl+Shift+V` + Remote Text Typing | **Paste** toolbar button |
 | **OCR** | Apple Vision (`⇧⌘C`, `⇧⌘T`) + Server Tesseract | Server Tesseract | Server Tesseract (read-only dialog) |
 | **Screenshots & Recording** | PNG + H.264/HEVC MP4 & AAC M4A | PNG + VA-API / FFmpeg / SW MP4 | PNG + Media Foundation / SW MP4 |
@@ -141,14 +143,14 @@ Collects live WebRTC receiver stats (resolution, FPS, bitrate, jitter, packet lo
 - **Anytime (even while keyboard is captured)**:
   - `Ctrl+Alt+F` (Left Alt, so `AltGr+F` still reaches the target): Toggle or exit fullscreen (releases held modifiers & keyboard capture on exit).
 - **While captured**: `Left Ctrl + Left Alt` (press & release alone) releases keyboard capture.
-- **While uncaptured**: `F11` Fullscreen, `Ctrl+N` New Connection, `Ctrl+R` Reload/Reconnect, `Ctrl+I` Connection Info, `Ctrl+L` Connection Log, `Ctrl+,` Settings, `Ctrl+Shift+S` Screenshot, `Ctrl+Shift+R` Record (VA-API/SW MP4), `Ctrl+Shift+V` Paste to Remote, `Ctrl+W` Disconnect, `Ctrl+Q` Quit.
+- **While uncaptured**: `F11` Fullscreen, `Ctrl+Shift+C` Crop Black Bars, `Ctrl+Shift+M` Mini Mode, `Ctrl+N` New Connection, `Ctrl+R` Reload/Reconnect, `Ctrl+I` Connection Info, `Ctrl+L` Connection Log, `Ctrl+,` Settings, `Ctrl+Shift+S` Screenshot, `Ctrl+Shift+R` Record (VA-API/SW MP4), `Ctrl+Shift+V` Paste to Remote, `Ctrl+W` Disconnect, `Ctrl+Q` Quit.
 
 ### Windows (`OverlookWinUI`)
 
 - **Anytime (even while keyboard is captured)**:
   - `Ctrl+Alt+F` (Left Alt, so `AltGr+F` still reaches the target): Toggle or exit fullscreen (releases held modifiers & keyboard capture on exit).
 - **While captured**: `Left Ctrl + Left Alt` (press & release alone) releases keyboard capture.
-- **While uncaptured**: `F11` Fullscreen, `Ctrl+B` Collapse/expand saved-devices sidebar (persisted across restarts & fullscreen), `Enter` Connect in form, `Tab` / `Shift+Tab` navigate controls. *(Other session actions use the top toolbar buttons.)*
+- **While uncaptured**: `F11` Fullscreen, `Ctrl+B` Collapse/expand saved-devices sidebar (persisted across restarts & fullscreen), `Ctrl+Shift+C` Crop Black Bars, `Ctrl+Shift+M` Mini Mode, `Enter` Connect in form, `Tab` / `Shift+Tab` navigate controls. *(Other session actions use the wrapping toolbar buttons.)*
 
 ---
 

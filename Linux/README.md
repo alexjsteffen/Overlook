@@ -98,7 +98,9 @@ its keyring entry too. A working desktop keyring is required for password saving
   loses focus, or the session ends.
 
 Shortcuts when the keyboard is not captured: **Ctrl+N** new connection,
-**Ctrl+R** reload/reconnect, **Ctrl+I** connection information, **Ctrl+L**
+**Ctrl+R** reload/reconnect, **Ctrl+Shift+C** crop black bars, **Ctrl+Shift+M**
+toggle Mini Mode (compact window with draggable top control strip containing
+Crop, Maximize/Restore, and Exit Mini), **Ctrl+I** connection information, **Ctrl+L**
 connection log, **Ctrl+,** settings, **Ctrl+Shift+S** save screenshot,
 **Ctrl+Shift+R** start/stop VAAPI recording, **Ctrl+Shift+V** paste clipboard to
 remote, **F11** or **Ctrl+Alt+F** fullscreen (header bar and sidebar are hidden,
