@@ -610,7 +610,21 @@ void ol_native_create_offer(OLNative *n, const char *stun_server) {
         g_object_set(rtc, "stun-server", stun_server, NULL);
     }
     if (should_add_transceiver) {
-        GstCaps *caps = gst_caps_from_string("application/x-rtp,media=video,encoding-name=H264,clock-rate=90000,payload=96");
+        GstCaps *caps = gst_caps_from_string(
+            "application/x-rtp,media=video,encoding-name=H264,clock-rate=90000,payload=96,"
+            "packetization-mode=(string)1,profile-level-id=(string)42e01f,level-asymmetry-allowed=(string)1,"
+            "rtcp-fb-nack=(boolean)true,rtcp-fb-nack-pli=(boolean)true,rtcp-fb-ccm-fir=(boolean)true; "
+            "application/x-rtp,media=video,encoding-name=H264,clock-rate=90000,payload=97,"
+            "packetization-mode=(string)1,profile-level-id=(string)42001f,level-asymmetry-allowed=(string)1,"
+            "rtcp-fb-nack=(boolean)true,rtcp-fb-nack-pli=(boolean)true,rtcp-fb-ccm-fir=(boolean)true; "
+            "application/x-rtp,media=video,encoding-name=H264,clock-rate=90000,payload=98,"
+            "packetization-mode=(string)1,profile-level-id=(string)64001f,level-asymmetry-allowed=(string)1,"
+            "rtcp-fb-nack=(boolean)true,rtcp-fb-nack-pli=(boolean)true,rtcp-fb-ccm-fir=(boolean)true");
+        if (!caps) {
+            caps = gst_caps_from_string(
+                "application/x-rtp,media=video,encoding-name=H264,clock-rate=90000,payload=96,"
+                "packetization-mode=(string)1,profile-level-id=(string)42e01f,level-asymmetry-allowed=(string)1");
+        }
         GstWebRTCRTPTransceiver *trans = NULL;
         g_signal_emit_by_name(rtc, "add-transceiver", GST_WEBRTC_RTP_TRANSCEIVER_DIRECTION_RECVONLY, caps, &trans);
         if (trans) gst_object_unref(trans);

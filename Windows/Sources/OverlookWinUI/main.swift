@@ -1090,10 +1090,74 @@ final class Desktop {
             return 0
         }, context)
     }
+    func runGLWebRTCOfferSmokeTest() -> Int32 {
+        final class OfferBox {
+            var passed = false
+            var errorMessage: String?
+            var sig = GLWebRTCSignaling(orientation: 0, pageID: "SmokeTestPageID")
+            var timer: UInt32 = 0
+        }
+        let box = OfferBox()
+        _ = try? box.sig.receive(Data(#"{"type":"id","id":"smoke-client-1"}"#.utf8))
+        let engine = ol_native_new({ event, text, number, ctx in
+            let b = Unmanaged<OfferBox>.fromOpaque(ctx!).takeUnretainedValue()
+            let ev = String(cString: event!)
+            let txt = String(cString: text!)
+            if ev == "local-offer" {
+                let hasVideo = txt.contains("m=video")
+                let hasH264 = txt.contains("H264/90000")
+                let hasPacketization = txt.contains("packetization-mode=1")
+                let hasProfile = txt.contains("profile-level-id=42e01f")
+                let hasRecvOnly = txt.contains("a=recvonly")
+                let hasMid = txt.contains("a=mid:")
+                let offerActions = b.sig.offer(txt)
+                var validIce = false
+                if case .send = offerActions.first {
+                    _ = try? b.sig.receive(Data(#"{"type":"answer","sdp":"v=0\r\n"}"#.utf8))
+                    if case .send(let iceJSON) = b.sig.localCandidate(line: 0, sdp: "candidate:1 1 UDP 1 10.89.1.232 50000 typ host").first,
+                       let obj = try? JSONSerialization.jsonObject(with: Data(iceJSON.utf8)) as? [String: Any],
+                       let mid = obj["sdpMid"] as? String, !mid.isEmpty {
+                        validIce = (obj["id"] as? String == "smoke-client-1")
+                    }
+                }
+                if hasVideo && hasH264 && hasPacketization && hasProfile && hasRecvOnly && hasMid && validIce {
+                    b.passed = true
+                } else {
+                    b.errorMessage = "Offer missing expected attributes (video=\(hasVideo), h264=\(hasH264), pkt=\(hasPacketization), profile=\(hasProfile), recvonly=\(hasRecvOnly), mid=\(hasMid), ice=\(validIce))"
+                }
+                ol_win_quit_message_loop(b.passed ? 0 : 1)
+            } else if ev == "error" {
+                b.errorMessage = txt
+                ol_win_quit_message_loop(1)
+            }
+            _ = number
+        }, Unmanaged.passUnretained(box).toOpaque())
+        guard let engine else {
+            print("GL WebRTC offer smoke test failed: could not create OLNative")
+            return 1
+        }
+        box.timer = ol_win_timer_add(5000, { ctx in
+            let b = Unmanaged<OfferBox>.fromOpaque(ctx!).takeUnretainedValue()
+            b.errorMessage = "Timed out waiting for local-offer"
+            ol_win_quit_message_loop(1)
+            return 0
+        }, Unmanaged.passUnretained(box).toOpaque())
+        ol_native_create_offer(engine, nil)
+        let rc = ol_win_run_message_loop()
+        if box.timer != 0 { ol_win_timer_remove(box.timer); box.timer = 0 }
+        ol_native_close(engine)
+        if !box.passed {
+            print("GL WebRTC offer smoke test failed: \(box.errorMessage ?? "unknown error")")
+            return 1
+        }
+        print("GL WebRTC offer smoke test passed.")
+        return rc
+    }
 }
 
 if CommandLine.arguments.contains("--certificate-response-smoke-test") ||
    CommandLine.arguments.contains("--sidebar-smoke-test") ||
+   CommandLine.arguments.contains("--gl-webrtc-offer-smoke-test") ||
    CommandLine.arguments.contains("--smoke-test") ||
    CommandLine.arguments.contains("--native-smoke-test") ||
    CommandLine.arguments.contains("--capture-smoke-test") ||
@@ -1107,8 +1171,10 @@ if CommandLine.arguments.contains("--certificate-response-smoke-test") {
 } else if CommandLine.arguments.contains("--sidebar-smoke-test") {
     do { try runSidebarSmokeTest(); exit(0) }
     catch { print("Sidebar smoke test failed: \(error)"); exit(1) }
+} else if CommandLine.arguments.contains("--gl-webrtc-offer-smoke-test") {
+    exit(Desktop().runGLWebRTCOfferSmokeTest())
 } else if CommandLine.arguments.contains("--help") {
-    print("Overlook for Windows\nUsage: Overlook.exe [--smoke-test | --native-smoke-test | --capture-smoke-test | --certificate-response-smoke-test | --sidebar-smoke-test]\nConnect to a PiKVM, GL.iNet Comet / GLKVM, or NanoKVM Cube device. --smoke-test checks the web console path; --native-smoke-test runs local GStreamer WebRTC VP8 and H.264 decode loopback; --capture-smoke-test verifies PNG screenshots and GStreamer Media Foundation / OpenH264 MP4 recording; --sidebar-smoke-test checks collapsible sidebar state, persistence, and fullscreen restoration.")
+    print("Overlook for Windows\nUsage: Overlook.exe [--smoke-test | --native-smoke-test | --capture-smoke-test | --certificate-response-smoke-test | --sidebar-smoke-test | --gl-webrtc-offer-smoke-test]\nConnect to a PiKVM, GL.iNet Comet / GLKVM, or NanoKVM Cube device. --smoke-test checks the web console path; --native-smoke-test runs local GStreamer WebRTC VP8 and H.264 decode loopback; --capture-smoke-test verifies PNG screenshots and GStreamer Media Foundation / OpenH264 MP4 recording; --sidebar-smoke-test checks collapsible sidebar state, persistence, and fullscreen restoration; --gl-webrtc-offer-smoke-test verifies GStreamer client-offerer H.264 SDP and GL.iNet WebRTC signaling.")
 } else {
     exit(Desktop().start())
 }

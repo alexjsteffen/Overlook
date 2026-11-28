@@ -1033,6 +1033,60 @@ typedef struct WSStartArgs {
     int is_hid;
 } WSStartArgs;
 
+static char *url_encode_query_token(const char *src) {
+    if (!src) return NULL;
+    size_t len = strlen(src);
+    char *out = (char *)calloc(len * 3 + 1, 1);
+    if (!out) return NULL;
+    size_t pos = 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '.' || c == '_' || c == '~') {
+            out[pos++] = (char)c;
+        } else {
+            sprintf_s(out + pos, 4, "%%%02X", c);
+            pos += 3;
+        }
+    }
+    out[pos] = '\0';
+    return out;
+}
+
+static void append_lws_auth_token_if_needed(OLNative *n, ParsedURL *pu, const char *url) {
+    if (!n || !pu || !url) return;
+    if (strstr(url, "/lws/ws") == NULL || wcsstr(pu->path, L"auth_token=") != NULL) return;
+
+    char *tok = NULL;
+    EnterCriticalSection(&n->lock);
+    if (n->cookie_token && n->cookie_token[0]) {
+        tok = _strdup(n->cookie_token);
+    }
+    LeaveCriticalSection(&n->lock);
+    if (!tok) return;
+
+    char *encoded = url_encode_query_token(tok);
+    SecureZeroMemory(tok, strlen(tok));
+    free(tok);
+    if (!encoded) return;
+
+    wchar_t *wtok = utf8_to_wide(encoded);
+    SecureZeroMemory(encoded, strlen(encoded));
+    free(encoded);
+    if (!wtok) return;
+
+    size_t cur_len = wcslen(pu->path);
+    size_t tok_len = wcslen(wtok);
+    const wchar_t *sep = wcschr(pu->path, L'?') ? L"&" : L"?";
+    if (cur_len + 1 + 11 + tok_len < 4096) {
+        wcscat_s(pu->path, 4096, sep);
+        wcscat_s(pu->path, 4096, L"auth_token=");
+        wcscat_s(pu->path, 4096, wtok);
+    }
+    SecureZeroMemory(wtok, tok_len * sizeof(wchar_t));
+    free(wtok);
+}
+
 static DWORD WINAPI ws_worker_thread(LPVOID param) {
     WSStartArgs *args = (WSStartArgs *)param;
     OLNative *n = args->n;
@@ -1042,12 +1096,16 @@ static DWORD WINAPI ws_worker_thread(LPVOID param) {
         emit_event(n, is_hid ? "hid-closed" : "error", "Invalid WebSocket URL", 0);
         goto done;
     }
+    if (!is_hid) {
+        append_lws_auth_token_if_needed(n, &pu, args->url);
+    }
 
     HINTERNET hSession = open_winhttp_session();
     HINTERNET hConnect = hSession ? WinHttpConnect(hSession, pu.host, pu.port, 0) : NULL;
     HINTERNET hReq = hConnect ? WinHttpOpenRequest(hConnect, L"GET", pu.path, NULL, WINHTTP_NO_REFERER,
                                                    WINHTTP_DEFAULT_ACCEPT_TYPES,
                                                    pu.is_https ? WINHTTP_FLAG_SECURE : 0) : NULL;
+    SecureZeroMemory(pu.path, sizeof(pu.path));
     if (!hReq) {
         if (hConnect) WinHttpCloseHandle(hConnect);
         if (hSession) WinHttpCloseHandle(hSession);
@@ -1109,12 +1167,24 @@ static DWORD WINAPI ws_worker_thread(LPVOID param) {
         goto done;
     }
 
+    DWORD wsStatusCode = 0;
+    DWORD wsStatusSize = sizeof(wsStatusCode);
+    WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                        WINHTTP_HEADER_NAME_BY_INDEX, &wsStatusCode, &wsStatusSize, WINHTTP_NO_HEADER_INDEX);
+
     HINTERNET hWs = WinHttpWebSocketCompleteUpgrade(hReq, 0);
     WinHttpCloseHandle(hReq);
     if (!hWs) {
         WinHttpCloseHandle(hConnect);
         WinHttpCloseHandle(hSession);
-        emit_event(n, is_hid ? "hid-closed" : "error", "WebSocket upgrade rejected by server", 0);
+        if (wsStatusCode > 0) {
+            char *errMsg = alloc_printf("WebSocket upgrade rejected by server (HTTP %lu)", (unsigned long)wsStatusCode);
+            emit_event(n, is_hid ? "hid-closed" : "error",
+                       errMsg ? errMsg : "WebSocket upgrade rejected by server", (int)wsStatusCode);
+            free(errMsg);
+        } else {
+            emit_event(n, is_hid ? "hid-closed" : "error", "WebSocket upgrade rejected by server", 0);
+        }
         goto done;
     }
 
@@ -1200,7 +1270,7 @@ static DWORD WINAPI ws_worker_thread(LPVOID param) {
     if (close_connect) WinHttpCloseHandle(close_connect);
     if (close_session) WinHttpCloseHandle(close_session);
 
-    if (InterlockedCompareExchange(&n->active, 0, 0)) {
+    if (close_ws && InterlockedCompareExchange(&n->active, 0, 0)) {
         if (is_hid) {
             emit_event(n, "hid-closed", "Keyboard and mouse connection closed", 0);
         } else {
