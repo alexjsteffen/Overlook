@@ -415,8 +415,7 @@ struct ContentView: View {
                 // On the container, not the popover: the handle runs the full height of the
                 // strip rather than stopping where the Connections card ends.
                 .resizablePanel(availableWidth: availablePanelWidth)
-                    .transition(.move(edge: .trailing))
-                }
+                .transition(.move(edge: .trailing))
             }
         }
         }

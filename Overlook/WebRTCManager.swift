@@ -337,7 +337,8 @@ class WebRTCManager: NSObject, ObservableObject {
     }
 
     private let autoCropLock = NSLock()
-    private var autoCropEnabledLocked = false
+    // Accessed on the main actor and decoder thread only while holding autoCropLock.
+    nonisolated(unsafe) private var autoCropEnabledLocked = false
     private let blackBarDetector = VideoBlackBarDetector()
     /// The app's audio settings, shared by every window's manager. Audio and Microphone both take
     /// effect on the next connect (the peer connections are built then); turning either off acts
