@@ -89,6 +89,7 @@ final class Desktop {
     let smoke = CommandLine.arguments.contains("--smoke-test")
     let nativeSmoke = CommandLine.arguments.contains("--native-smoke-test")
     let captureSmoke = CommandLine.arguments.contains("--capture-smoke-test")
+    let glWebRTCOfferSmoke = CommandLine.arguments.contains("--gl-webrtc-offer-smoke-test")
     var webConsoleAvailable: Bool {
         ProcessInfo.processInfo.environment["OVERLOOK_DISABLE_WEB_CONSOLE"] != "1"
     }
@@ -120,7 +121,7 @@ final class Desktop {
         native?.stop()
         clearWebCertificate()
         ol_unref(app)
-        return (smoke || nativeSmoke || captureSmoke) && !smokePassed ? 1 : result
+        return (smoke || nativeSmoke || captureSmoke || glWebRTCOfferSmoke) && !smokePassed ? 1 : result
     }
 
     func action(_ map: UnsafeMutableRawPointer, _ name: String, _ run: @escaping () -> Void) {
@@ -315,7 +316,17 @@ final class Desktop {
         catch { bookmarksWritable = false; toast("Cannot read saved devices: \(error.localizedDescription). Repair the file before saving.") }
         showConnect()
         ol_present(window)
-        if nativeSmoke || captureSmoke {
+        if glWebRTCOfferSmoke {
+            NativeSession.runGLWebRTCOfferSmokeTest { [unowned self] passed, error in
+                self.smokePassed = passed
+                if passed {
+                    print("GL WebRTC offer smoke test passed.")
+                } else {
+                    print("GL WebRTC offer smoke test failed: \(error ?? "unknown error")")
+                }
+                ol_quit(self.app)
+            }
+        } else if nativeSmoke || captureSmoke {
             startNative(host: "Local test")
             native?.test(h264: captureSmoke)
         } else if smoke {
@@ -1226,7 +1237,7 @@ final class Desktop {
 }
 
 if CommandLine.arguments.contains("--help") {
-    print("Overlook for Linux\nUsage: overlook [--smoke-test | --native-smoke-test | --capture-smoke-test]\nConnect to a PiKVM, GL.iNet Comet / GLKVM, or NanoKVM Cube device. --smoke-test loads a local page; --native-smoke-test receives video from a local WebRTC peer; --capture-smoke-test verifies PNG screenshots and VAAPI MP4 recording.")
+    print("Overlook for Linux\nUsage: overlook [--smoke-test | --native-smoke-test | --capture-smoke-test | --gl-webrtc-offer-smoke-test]\nConnect to a PiKVM, GL.iNet Comet / GLKVM, or NanoKVM Cube device. --smoke-test loads a local page; --native-smoke-test receives video from a local WebRTC peer; --capture-smoke-test verifies PNG screenshots and VAAPI MP4 recording; --gl-webrtc-offer-smoke-test verifies GStreamer client-offerer H.264 SDP and GL.iNet WebRTC signaling.")
 } else {
     exit(Desktop().start())
 }

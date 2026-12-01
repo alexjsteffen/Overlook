@@ -24,10 +24,11 @@ struct OLNative {
     SoupSession *http;
     SoupWebsocketConnection *socket, *hid;
     GCancellable *cancel;
-    guint bus, sender_bus;
+    guint bus, sender_bus, socket_generation;
     gboolean got_frame, inhibited, recv_transceiver_added;
     GHashTable *allowed;
     char *rejected;
+    char *cookie_token;
     OLNativeInput input;
     void *input_context;
     GBytes *last_frame_bytes;
@@ -182,6 +183,10 @@ static gboolean free_native(gpointer data) {
     gst_clear_object(&n->sender_rtc); gst_clear_object(&n->sender);
     g_clear_object(&n->socket); g_clear_object(&n->hid); g_clear_object(&n->http); g_clear_object(&n->cancel);
     g_hash_table_destroy(n->allowed); g_free(n->rejected);
+    if (n->cookie_token) {
+        memset(n->cookie_token, 0, strlen(n->cookie_token));
+        g_clear_pointer(&n->cookie_token, g_free);
+    }
     g_free(n); return G_SOURCE_REMOVE;
 }
 static void release(gpointer data) {
@@ -399,7 +404,21 @@ void ol_native_create_offer(OLNative *n, const char *stun_server) {
     }
     if (!n->recv_transceiver_added) {
         n->recv_transceiver_added=TRUE;
-        GstCaps *caps=gst_caps_from_string("application/x-rtp,media=video,encoding-name=H264,clock-rate=90000,payload=96");
+        GstCaps *caps=gst_caps_from_string(
+            "application/x-rtp,media=video,encoding-name=H264,clock-rate=90000,payload=96,"
+            "packetization-mode=(string)1,profile-level-id=(string)42e01f,level-asymmetry-allowed=(string)1,"
+            "rtcp-fb-nack=(boolean)true,rtcp-fb-nack-pli=(boolean)true,rtcp-fb-ccm-fir=(boolean)true; "
+            "application/x-rtp,media=video,encoding-name=H264,clock-rate=90000,payload=97,"
+            "packetization-mode=(string)1,profile-level-id=(string)42001f,level-asymmetry-allowed=(string)1,"
+            "rtcp-fb-nack=(boolean)true,rtcp-fb-nack-pli=(boolean)true,rtcp-fb-ccm-fir=(boolean)true; "
+            "application/x-rtp,media=video,encoding-name=H264,clock-rate=90000,payload=98,"
+            "packetization-mode=(string)1,profile-level-id=(string)64001f,level-asymmetry-allowed=(string)1,"
+            "rtcp-fb-nack=(boolean)true,rtcp-fb-nack-pli=(boolean)true,rtcp-fb-ccm-fir=(boolean)true");
+        if (!caps) {
+            caps=gst_caps_from_string(
+                "application/x-rtp,media=video,encoding-name=H264,clock-rate=90000,payload=96,"
+                "packetization-mode=(string)1,profile-level-id=(string)42e01f,level-asymmetry-allowed=(string)1");
+        }
         GstWebRTCRTPTransceiver *trans=NULL;
         g_signal_emit_by_name(n->rtc,"add-transceiver",GST_WEBRTC_RTP_TRANSCEIVER_DIRECTION_RECVONLY,caps,&trans);
         if (trans) gst_object_unref(trans);
@@ -420,7 +439,10 @@ void ol_native_answer(OLNative *n, const char *text) {
     gst_webrtc_session_description_free(answer);
 }
 void ol_native_ice(OLNative *n, unsigned int line, const char *candidate) {
-    if (n->rtc) g_signal_emit_by_name(n->rtc,"add-ice-candidate",line,candidate);
+    if (!n || !n->rtc || !g_atomic_int_get(&n->active) || !candidate) return;
+    if (strncmp(candidate, "a=", 2) == 0) candidate += 2;
+    if (!candidate[0] || strcmp(candidate, "end-of-candidates") == 0) return;
+    g_signal_emit_by_name(n->rtc,"add-ice-candidate",line,candidate);
 }
 // libsoup runs on the GTK loop, supports Linux WebSockets and a per-session cookie jar.
 // Certificates the system does not trust are only accepted when their SHA-256
@@ -473,12 +495,72 @@ static void fail_request(OLNative *n, GError *error) {
 void ol_native_allow(OLNative *n, const char *key, const char *sha256) {
     g_hash_table_replace(n->allowed,g_ascii_strdown(key,-1),g_ascii_strdown(sha256,-1));
 }
+static void set_cookie_token(OLNative *n, const char *token) {
+    if (!n) return;
+    if (n->cookie_token) {
+        memset(n->cookie_token, 0, strlen(n->cookie_token));
+        g_clear_pointer(&n->cookie_token, g_free);
+    }
+    if (token && token[0]) n->cookie_token = g_strdup(token);
+}
+static void capture_auth_cookie(OLNative *n, SoupMessage *message) {
+    if (!n || !message) return;
+    GSList *cookies = soup_cookies_from_response(message);
+    for (GSList *l = cookies; l; l = l->next) {
+        SoupCookie *cookie = (SoupCookie *)l->data;
+        const char *name = soup_cookie_get_name(cookie);
+        const char *val = soup_cookie_get_value(cookie);
+        if (name && val && val[0] &&
+            (!g_strcmp0(name, "auth_token") || !g_strcmp0(name, "nano-kvm-token"))) {
+            set_cookie_token(n, val);
+            break;
+        }
+    }
+    soup_cookies_free(cookies);
+}
+static char *append_lws_auth_token_if_needed(OLNative *n, const char *url) {
+    if (!n || !url) return NULL;
+    if (strstr(url, "/lws/ws") == NULL || strstr(url, "auth_token=") != NULL) return NULL;
+    const char *tok = (n->cookie_token && n->cookie_token[0]) ? n->cookie_token : NULL;
+    char *jar_tok = NULL;
+    if (!tok && n->http) {
+        SoupCookieJar *jar = SOUP_COOKIE_JAR(soup_session_get_feature(n->http, SOUP_TYPE_COOKIE_JAR));
+        if (jar) {
+            GSList *all = soup_cookie_jar_all_cookies(jar);
+            for (GSList *l = all; l; l = l->next) {
+                SoupCookie *cookie = (SoupCookie *)l->data;
+                const char *name = soup_cookie_get_name(cookie);
+                const char *val = soup_cookie_get_value(cookie);
+                if (name && val && val[0] &&
+                    (!g_strcmp0(name, "auth_token") || !g_strcmp0(name, "nano-kvm-token"))) {
+                    jar_tok = g_strdup(val);
+                    tok = jar_tok;
+                    break;
+                }
+            }
+            soup_cookies_free(all);
+        }
+    }
+    if (!tok) return NULL;
+    char *encoded = g_uri_escape_string(tok, NULL, FALSE);
+    if (jar_tok) {
+        memset(jar_tok, 0, strlen(jar_tok));
+        g_free(jar_tok);
+    }
+    if (!encoded) return NULL;
+    const char *sep = strchr(url, '?') ? "&" : "?";
+    char *out = g_strdup_printf("%s%sauth_token=%s", url, sep, encoded);
+    memset(encoded, 0, strlen(encoded));
+    g_free(encoded);
+    return out;
+}
 typedef struct { OLNative *n; SoupMessage *message; } Request;
 static void http_done(GObject *source, GAsyncResult *result, gpointer data) {
     Request *r=data; GError *error=NULL;
     GBytes *bytes=soup_session_send_and_read_finish(SOUP_SESSION(source),result,&error);
     if (error) { if (!g_error_matches(error,G_IO_ERROR,G_IO_ERROR_CANCELLED)) fail_request(r->n,error); g_clear_error(&error); }
     else {
+        capture_auth_cookie(r->n,r->message);
         gsize size=0; const char *raw=g_bytes_get_data(bytes,&size); gchar *body=g_strndup(raw,size);
         emit(r->n,"http",body,soup_message_get_status(r->message)); g_free(body); g_bytes_unref(bytes);
     }
@@ -496,6 +578,7 @@ void ol_native_http(OLNative *n, const char *method, const char *url, const char
     soup_session_send_and_read_async(n->http,message,G_PRIORITY_DEFAULT,n->cancel,http_done,r);
 }
 void ol_native_cookie(OLNative *n, const char *url, const char *token) {
+    set_cookie_token(n,token);
     GUri *uri=g_uri_parse(url,G_URI_FLAGS_NONE,NULL); if (!uri) return;
     gboolean secure=g_strcmp0(g_uri_get_scheme(uri),"https")==0;
     SoupCookieJar *jar=SOUP_COOKIE_JAR(soup_session_get_feature(n->http,SOUP_TYPE_COOKIE_JAR));
@@ -507,35 +590,77 @@ void ol_native_cookie(OLNative *n, const char *url, const char *token) {
     soup_cookie_jar_add_cookie(jar,nano);
     g_uri_unref(uri);
 }
+typedef struct { OLNative *n; SoupMessage *message; guint generation; } SocketRequest;
 static void socket_message(SoupWebsocketConnection *socket, gint type, GBytes *bytes, gpointer data) {
-    if (type!=SOUP_WEBSOCKET_DATA_TEXT) return;
+    OLNative *n=data;
+    if (type!=SOUP_WEBSOCKET_DATA_TEXT || socket!=n->socket) return;
     gsize size; const char *raw=g_bytes_get_data(bytes,&size); char *text=g_strndup(raw,size);
-    emit(data,"ws",text,0); g_free(text);
+    emit(n,"ws",text,0); g_free(text);
 }
-static void socket_closed(SoupWebsocketConnection *socket, gpointer data) { emit(data,"error","Janus signaling connection closed",0); }
-static void socket_error(SoupWebsocketConnection *socket, GError *error, gpointer data) { emit(data,"error",error->message,0); }
+static void socket_closed(SoupWebsocketConnection *socket, gpointer data) {
+    OLNative *n=data;
+    if (socket!=n->socket) return;
+    emit(n,"error","Video signaling connection closed",0);
+}
+static void socket_error(SoupWebsocketConnection *socket, GError *error, gpointer data) {
+    OLNative *n=data;
+    if (socket!=n->socket) return;
+    emit(n,"error",error->message,0);
+}
 static void socket_ready(GObject *source, GAsyncResult *result, gpointer data) {
-    OLNative *n=data; GError *error=NULL;
+    SocketRequest *r=data; OLNative *n=r->n; GError *error=NULL;
     SoupWebsocketConnection *socket=soup_session_websocket_connect_finish(SOUP_SESSION(source),result,&error);
-    if (error) { if (!g_error_matches(error,G_IO_ERROR,G_IO_ERROR_CANCELLED)) fail_request(n,error); g_clear_error(&error); }
-    else if (!g_atomic_int_get(&n->active)) { soup_websocket_connection_close(socket,1000,NULL); g_object_unref(socket); }
-    else {
+    if (r->generation!=n->socket_generation) {
+        g_clear_error(&error);
+        if (socket) { soup_websocket_connection_close(socket,1000,NULL); g_object_unref(socket); }
+    } else if (error) {
+        if (!g_error_matches(error,G_IO_ERROR,G_IO_ERROR_CANCELLED)) {
+            if (n->rejected) {
+                fail_request(n,error);
+            } else {
+                guint status=soup_message_get_status(r->message);
+                if (status>0 && status!=SOUP_STATUS_SWITCHING_PROTOCOLS) {
+                    char *msg=g_strdup_printf("%s (HTTP %u)",error->message,status);
+                    emit(n,"error",msg,(int)status);
+                    g_free(msg);
+                } else {
+                    emit(n,"error",error->message,0);
+                }
+            }
+        }
+        g_clear_error(&error);
+    } else if (!g_atomic_int_get(&n->active)) {
+        soup_websocket_connection_close(socket,1000,NULL); g_object_unref(socket);
+    } else {
         n->socket=socket;
         g_signal_connect(socket,"message",G_CALLBACK(socket_message),n);
         g_signal_connect(socket,"closed",G_CALLBACK(socket_closed),n);
         g_signal_connect(socket,"error",G_CALLBACK(socket_error),n);
         emit(n,"open","",0);
     }
-    release(n);
+    g_object_unref(r->message); release(n); g_free(r);
 }
 void ol_native_socket(OLNative *n, const char *url, const char *origin) {
-    SoupMessage *message=soup_message_new("GET",url);
+    n->socket_generation++;
+    if (n->socket) {
+        g_signal_handlers_disconnect_by_data(n->socket,n);
+        soup_websocket_connection_close(n->socket,1000,NULL);
+        g_clear_object(&n->socket);
+    }
+    char *augmented=append_lws_auth_token_if_needed(n,url);
+    const char *target=augmented ? augmented : url;
+    SoupMessage *message=soup_message_new("GET",target);
+    if (augmented) {
+        memset(augmented,0,strlen(augmented));
+        g_free(augmented);
+    }
     if (!message) { emit(n,"error","Invalid signaling URL",0); return; }
     char *janus_protocols[]={"janus-protocol",NULL};
     char **protocols=strstr(url,"/janus/ws") ? janus_protocols : NULL;
     guard_tls(n,message);
-    soup_session_websocket_connect_async(n->http,message,origin,protocols,G_PRIORITY_DEFAULT,n->cancel,socket_ready,retain(n));
-    g_object_unref(message);
+    SocketRequest *r=g_new0(SocketRequest,1);
+    r->n=retain(n); r->message=message; r->generation=n->socket_generation;
+    soup_session_websocket_connect_async(n->http,message,origin,protocols,G_PRIORITY_DEFAULT,n->cancel,socket_ready,r);
 }
 void ol_native_send(OLNative *n, const char *json) {
     if (n->socket && soup_websocket_connection_get_state(n->socket)==SOUP_WEBSOCKET_STATE_OPEN) soup_websocket_connection_send_text(n->socket,json);

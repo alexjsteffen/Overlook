@@ -12,15 +12,19 @@ private final class HTTPCompletionBox {
 /// streaming-thread callbacks onto that loop before calling into Swift.
 final class NativeSession {
     struct Certificate { let key: String; let sha256: String; let reason: String }
-    private enum Stage { case idle, login, janus, nanoStream }
+    private enum Stage { case idle, login, probing, janus, glWebRTC, nanoStream }
 
     private var engine: OpaquePointer!
     private var signaling = JanusSignaling()
+    private var glSignaling = GLWebRTCSignaling()
     private var nanoSignaling = NanoKVMSignaling()
     private var nanoKeyboard = NanoKVMKeyboardState()
     private var nanoMouse = NanoKVMMouseState()
     private(set) var isNanoKVM = false
     private var canFallbackToHTTP = false
+    private var triedJanus = false
+    private var triedGLWebRTC = false
+    private var detectedOrientation = 0
     private var nanoSocketOpenedAt: Date?
     private var timer: UInt32 = 0
     private(set) var base: URL?
@@ -117,6 +121,9 @@ final class NativeSession {
         let resolved = MediaNetwork.needsResolution(host: host) ? HostResolver.addresses(of: host) : []
         mediaRoute = MediaRoute.decide(preference: mediaAddressesPreference, host: host, resolved: resolved)
         detectedVideoMode = nil
+        detectedOrientation = 0
+        triedJanus = false
+        triedGLWebRTC = false
         sentWakeOnConnect = false
         scrollAccumulator.reset()
         pasteGeneration += 1
@@ -139,11 +146,23 @@ final class NativeSession {
     }
     private func openJanus() {
         guard let base else { return }
+        triedJanus = true
+        signaling = JanusSignaling()
         stage = .janus
         started = Date()
         onStatus("Opening video signaling…")
         ConnectionLog.shared.info(.signaling, "Opening Janus WebSocket")
         ol_native_socket(engine, KVMRequest.endpoint(base, path: "janus/ws", websocket: true).absoluteString, origin)
+    }
+    private func openGLWebRTC() {
+        guard let base else { return }
+        triedGLWebRTC = true
+        stage = .glWebRTC
+        started = Date()
+        glSignaling.reset(orientation: detectedOrientation)
+        onStatus("Opening WebRTC (Native) signaling…")
+        ConnectionLog.shared.info(.signaling, "Opening GL.iNet Native WebRTC WebSocket (/lws/ws)")
+        ol_native_socket(engine, glSignaling.websocketURL(base: base).absoluteString, origin)
     }
     private func openNanoStream() {
         guard let base else { return }
@@ -172,6 +191,7 @@ final class NativeSession {
         ol_native_allow(engine, certificate.key, certificate.sha256)
         switch stage {
         case .janus: openJanus()
+        case .glWebRTC: openGLWebRTC()
         case .nanoStream: openNanoStream()
         default: login()
         }
@@ -193,12 +213,9 @@ final class NativeSession {
     }
     private func fail(_ text: String) {
         guard !stopped else { return }
-        let message = (!receivedFrame && KVMVideoMode.blocksStream(detectedVideoMode))
-            ? KVMNativeWebRTCVideoModeError().localizedDescription
-            : text
-        ConnectionLog.shared.error(.lifecycle, message)
+        ConnectionLog.shared.error(.lifecycle, text)
         stop()
-        onFailure(message)
+        onFailure(text)
     }
     private func tick() {
         guard !stopped, !awaitingTrust else { return }
@@ -216,7 +233,11 @@ final class NativeSession {
                 send(NanoKVMHID.heartbeat); lastPing = Date()
             }
         } else {
-            if signaling.sessionID != nil {
+            if stage == .glWebRTC {
+                if glSignaling.clientID != nil && Date().timeIntervalSince(lastKeepalive) >= 2 {
+                    performGLWebRTC(glSignaling.ping()); lastKeepalive = Date()
+                }
+            } else if signaling.sessionID != nil {
                 if Date().timeIntervalSince(lastMessage) > 45 { fail("The video service stopped responding."); return }
                 if Date().timeIntervalSince(lastKeepalive) >= 15 {
                     perform([signaling.keepalive()]); lastKeepalive = Date()
@@ -283,6 +304,32 @@ final class NativeSession {
             }
         }
     }
+    private func performGLWebRTC(_ actions: [GLWebRTCSignaling.Action]) {
+        for action in actions {
+            switch action {
+            case .send(let jsonText):
+                ol_native_send(engine, jsonText)
+            case .createOffer(let stunServer):
+                onStatus("Negotiating WebRTC (Native) video…")
+                ol_native_create_offer(engine, mediaRoute.addsPublicSTUN ? stunServer : nil)
+            case .answer(let sdp):
+                onStatus("Waiting for video…")
+                let filtered = mediaRoute.filterRemoteOffer(sdp)
+                if filtered.keptWholeOffer {
+                    ConnectionLog.shared.info(.ice, "Kept whole WebRTC (Native) answer because network filter would leave no ICE candidates")
+                } else if !filtered.dropped.isEmpty {
+                    ConnectionLog.shared.info(.ice, "Filtered \(filtered.dropped.count) remote ICE candidate(s) from WebRTC (Native) answer")
+                }
+                ol_native_answer(engine, filtered.sdp)
+            case .candidate(let line, let text):
+                if let candidate = ICECandidateLine(text), !mediaRoute.keepsRemote(candidate) {
+                    ConnectionLog.shared.info(.ice, "Dropped remote WebRTC (Native) ICE candidate (\(candidate.label)) outside chosen network")
+                    continue
+                }
+                ol_native_ice(engine, UInt32(max(0, line)), text)
+            }
+        }
+    }
     private func event(_ event: String, text: String, number: Int) {
         guard !stopped else { return }
         switch event {
@@ -297,6 +344,16 @@ final class NativeSession {
                     login()
                     return
                 }
+            }
+            if stage == .janus, !receivedFrame, !triedGLWebRTC, signaling.sessionID == nil {
+                ConnectionLog.shared.info(.signaling, "Janus signaling unavailable (\(text)); trying GL.iNet Native WebRTC (/lws/ws)")
+                openGLWebRTC()
+                return
+            }
+            if stage == .glWebRTC, !receivedFrame, !triedJanus, glSignaling.clientID == nil {
+                ConnectionLog.shared.info(.signaling, "GL.iNet Native WebRTC unavailable (\(text)); trying Janus (/janus/ws)")
+                openJanus()
+                return
             }
             fail(text)
         case "certificate":
@@ -336,13 +393,23 @@ final class NativeSession {
                     }
                 }
             } else {
-                openJanus()
                 openHID()
+                stage = .probing
+                started = Date()
+                onStatus("Detecting video mode…")
                 requestJSON(path: "api/system/get_config", type: KVMSystemGetConfigResult.self) { [weak self] res in
-                    guard let self, !self.stopped, case .success(let r) = res else { return }
-                    self.detectedVideoMode = r.config.videoMode
-                    if KVMVideoMode.blocksStream(r.config.videoMode), !self.receivedFrame {
-                        self.fail(KVMNativeWebRTCVideoModeError().localizedDescription)
+                    guard let self, !self.stopped, self.stage == .probing else { return }
+                    switch res {
+                    case .success(let r):
+                        self.detectedVideoMode = r.config.videoMode
+                        self.detectedOrientation = r.config.orientation
+                        if r.config.videoMode == KVMVideoMode.nativeWebRTC {
+                            self.openGLWebRTC()
+                        } else {
+                            self.openJanus()
+                        }
+                    case .failure:
+                        self.openJanus()
                     }
                 }
             }
@@ -353,6 +420,11 @@ final class NativeSession {
                 lastMessage = Date()
                 lastKeepalive = Date()
                 ConnectionLog.shared.info(.signaling, "NanoKVM video signaling connected")
+            } else if stage == .glWebRTC {
+                lastMessage = Date()
+                lastKeepalive = Date()
+                ConnectionLog.shared.info(.signaling, "GL.iNet Native WebRTC signaling connected")
+                performGLWebRTC(glSignaling.begin())
             } else {
                 ConnectionLog.shared.info(.signaling, "Janus signaling connected")
                 perform(signaling.begin())
@@ -362,12 +434,19 @@ final class NativeSession {
             if isNanoKVM {
                 do { performNano(try nanoSignaling.receive(Data(text.utf8))) }
                 catch { fail(error.localizedDescription) }
+            } else if stage == .glWebRTC {
+                do { performGLWebRTC(try glSignaling.receive(Data(text.utf8))) }
+                catch { fail(error.localizedDescription) }
             } else {
                 do { perform(try signaling.receive(Data(text.utf8))) }
                 catch { fail(error.localizedDescription) }
             }
         case "local-offer":
-            performNano([nanoSignaling.offer(text)])
+            if isNanoKVM {
+                performNano([nanoSignaling.offer(text)])
+            } else if stage == .glWebRTC {
+                performGLWebRTC(glSignaling.offer(text))
+            }
         case "answer": perform([signaling.answer(text)])
         case "ice":
             if let candidate = ICECandidateLine(text), !mediaRoute.keepsLocal(candidate) {
@@ -376,6 +455,8 @@ final class NativeSession {
             }
             if isNanoKVM {
                 performNano([nanoSignaling.localCandidate(line: number, sdp: text)])
+            } else if stage == .glWebRTC {
+                performGLWebRTC(glSignaling.localCandidate(line: number, sdp: text))
             } else {
                 perform([signaling.candidate(line: number, sdp: text)])
             }
@@ -830,5 +911,75 @@ final class NativeSession {
             }
         }
         sendPart(at: 0)
+    }
+
+    static func runGLWebRTCOfferSmokeTest(completion: @escaping (Bool, String?) -> Void) {
+        final class OfferBox {
+            var finished = false
+            var timer: UInt32 = 0
+            var engine: OpaquePointer?
+            var sig = GLWebRTCSignaling(orientation: 0, pageID: "SmokeTestPageID")
+            let completion: (Bool, String?) -> Void
+            init(_ completion: @escaping (Bool, String?) -> Void) { self.completion = completion }
+            @discardableResult
+            func finish(passed: Bool, error: String?) -> Bool {
+                guard !finished else { return false }
+                finished = true
+                if timer != 0 { g_source_remove(timer); timer = 0 }
+                if let engine { ol_native_close(engine); self.engine = nil }
+                completion(passed, error)
+                return true
+            }
+        }
+        let box = OfferBox(completion)
+        _ = try? box.sig.receive(Data(#"{"type":"id","id":"smoke-client-1"}"#.utf8))
+        let ptr = Unmanaged.passRetained(box).toOpaque()
+        guard let engine = ol_native_new({ event, text, _, ctx in
+            let b = Unmanaged<OfferBox>.fromOpaque(ctx!).takeUnretainedValue()
+            let ev = String(cString: event!)
+            let txt = String(cString: text!)
+            if ev == "local-offer" {
+                let hasVideo = txt.contains("m=video")
+                let hasH264 = txt.contains("H264/90000")
+                let hasPacketization = txt.contains("packetization-mode=1")
+                let hasProfile = txt.contains("profile-level-id=42e01f")
+                let hasRecvOnly = txt.contains("a=recvonly")
+                let hasMid = txt.contains("a=mid:")
+                let offerActions = b.sig.offer(txt)
+                var validIce = false
+                if case .send = offerActions.first {
+                    _ = try? b.sig.receive(Data(#"{"type":"answer","sdp":"v=0\r\n"}"#.utf8))
+                    if case .send(let iceJSON) = b.sig.localCandidate(line: 0, sdp: "candidate:1 1 UDP 1 10.89.1.232 50000 typ host").first,
+                       let obj = try? JSONSerialization.jsonObject(with: Data(iceJSON.utf8)) as? [String: Any],
+                       let mid = obj["sdpMid"] as? String, !mid.isEmpty {
+                        validIce = (obj["id"] as? String == "smoke-client-1")
+                    }
+                }
+                let didFinish: Bool
+                if hasVideo && hasH264 && hasPacketization && hasProfile && hasRecvOnly && hasMid && validIce {
+                    didFinish = b.finish(passed: true, error: nil)
+                } else {
+                    didFinish = b.finish(passed: false, error: "Offer missing expected attributes (video=\(hasVideo), h264=\(hasH264), pkt=\(hasPacketization), profile=\(hasProfile), recvonly=\(hasRecvOnly), mid=\(hasMid), ice=\(validIce))")
+                }
+                if didFinish { Unmanaged<OfferBox>.fromOpaque(ctx!).release() }
+            } else if ev == "error" {
+                if b.finish(passed: false, error: txt) {
+                    Unmanaged<OfferBox>.fromOpaque(ctx!).release()
+                }
+            }
+        }, ptr) else {
+            Unmanaged<OfferBox>.fromOpaque(ptr).release()
+            completion(false, "Could not create OLNative")
+            return
+        }
+        box.engine = engine
+        box.timer = g_timeout_add(5000, { ctx in
+            let b = Unmanaged<OfferBox>.fromOpaque(ctx!).takeUnretainedValue()
+            if b.finish(passed: false, error: "Timed out waiting for local-offer") {
+                Unmanaged<OfferBox>.fromOpaque(ctx!).release()
+            }
+            return 0
+        }, ptr)
+        ol_native_create_offer(engine, nil)
     }
 }
